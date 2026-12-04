@@ -1,5 +1,51 @@
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light"><title>RepArchive</title><link rel="icon" href="页面资源/logo.svg" type="image/svg+xml"><link rel="stylesheet" href="页面资源/viewer.css"></head>
-<body><div id="app"><aside id="sidebar"><header class="brand"><img class="brand-icon" src="页面资源/logo.svg" alt=""><b>RepArchive</b></header><div class="side-head"><h1 id="side-title">CHATS</h1><button id="about" class="icon" aria-label="アーカイブ情報">ⓘ</button></div><div class="fandom-tab">Fandom Chat</div><label class="search"><span>⌕</span><input id="room-search" type="search" placeholder="推しを検索" aria-label="推しを検索"></label><div id="room-list"></div><nav id="navigation" aria-label="ページ"><button data-view="chats" class="active"><span>♧</span>CHATS</button><button data-view="answers"><span>▷</span>リプライ</button><button data-view="people"><span>♡</span>推し</button><button data-view="saved"><span>☆</span>保存</button></nav></aside><main id="main"></main></div>
-<dialog id="modal"><div class="modal-bar"><button class="modal-close" aria-label="閉じる"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div><div id="modal-body"></div></dialog>
-<script src="页面资源/archive-data.js"></script><script src="页面资源/viewer.js"></script></body></html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>RepArchive</title>
+<link rel="icon" href="页面资源/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="页面资源/viewer.css">
+</head>
+<body>
+<div id="app">
+<aside id="sidebar">
+  <header class="brand">
+    <svg class="brand-icon" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12"/><path d="M10 12h20v5H10zM12 18v12h16V18M17 23h6"/></svg><b>RepArchive</b>
+    <button id="about" class="icon-button" aria-label="表示設定とアーカイブ情報"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+  </header>
+  <h1 id="side-title">CHATS</h1>
+  <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input id="room-search" type="search" placeholder="推しを検索" aria-label="推しを検索"></label>
+  <div id="room-list"></div>
+  <nav id="navigation" aria-label="ページ">
+    <button data-view="chats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/></svg>CHATS</button>
+    <button data-view="answers"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/></svg>リプライ</button>
+    <button data-view="people"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-9.6A4 4 0 0 1 12 8a4 4 0 0 1 7 2.4C19 15.6 12 20 12 20z"/></svg>推し</button>
+    <button data-view="saved"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.5 5.1 5.6.8-4 3.9.9 5.6-5-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/></svg>保存</button>
+  </nav>
+</aside>
+<main id="main"></main>
+</div>
+
+<dialog id="modal">
+  <div class="modal-bar"><button class="modal-close icon-button" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+  <div id="modal-body"></div>
+</dialog>
+
+<dialog id="lightbox" aria-label="写真・動画ビューア">
+  <header class="lightbox-bar">
+    <span id="lightbox-count"></span><time id="lightbox-date"></time>
+    <button id="lightbox-context" type="button">チャットで表示</button>
+    <a id="lightbox-open" target="_blank" rel="noopener">元ファイル</a>
+    <button id="lightbox-close" type="button" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </header>
+  <div id="lightbox-stage"></div>
+  <button id="lightbox-prev" class="lightbox-nav" type="button" aria-label="前へ"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
+  <button id="lightbox-next" class="lightbox-nav" type="button" aria-label="次へ"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+</dialog>
+
+<script src="页面资源/archive-data.js"></script>
+<script src="页面资源/viewer.js"></script>
+</body>
+</html>
