@@ -48,13 +48,34 @@ def json_write(path, value):
         Path(name).unlink(missing_ok=True)
 
 
+HTTP_HINTS = {401: '登录会话已失效，请重新登录', 429: '请求过于频繁，请稍后再试'}
+# 按原因类型名匹配，不导入 ssl：它加载失败正是需要说明的情况之一。
+NETWORK_HINTS = {'gaierror': '无法解析服务器地址，请检查网络或 DNS', 'SSLCertVerificationError': '服务器证书校验失败，请检查系统时间或代理',
+                 'ConnectionRefusedError': '服务器拒绝连接，请稍后再试', 'ConnectionResetError': '连接被中断，请稍后再试',
+                 'TimeoutError': '网络请求超时，请稍后再试', 'timeout': '网络请求超时，请稍后再试'}
+
+
 def safe_error(exc):
+    """给用户看的错误说明。不输出请求 URL、请求体、认证响应或登录会话。"""
     if isinstance(exc, HTTPError):
-        return f'HTTP {exc.code}'
-    if isinstance(exc, (URLError, TimeoutError, OSError)):
-        return f'网络或文件错误 ({type(exc).__name__})'
-    # 不输出请求 URL、请求体、认证响应或登录会话。
-    return str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        hint = HTTP_HINTS.get(exc.code) or ('Replive 服务暂时不可用，请稍后再试' if exc.code >= 500 else '')
+        return f'{hint}（HTTP {exc.code}）' if hint else f'HTTP {exc.code}'
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        if 'unknown url type' in str(reason):
+            return '本机 Python 无法使用 HTTPS（SSL 模块加载失败），请修复 Python 环境后重新启动'
+        name = type(reason).__name__ if isinstance(reason, BaseException) else 'URLError'
+        return f'{NETWORK_HINTS.get(name, "无法连接服务器，请检查网络")}（{name}）'
+    name = type(exc).__name__
+    if name in NETWORK_HINTS:
+        return f'{NETWORK_HINTS[name]}（{name}）'
+    if isinstance(exc, PermissionError):
+        return '没有读写该位置的权限，请更换保存位置或调整权限（PermissionError）'
+    if isinstance(exc, OSError):
+        if exc.errno == 28:
+            return '磁盘空间不足，请清理后再试（OSError）'
+        return f'网络或文件错误 ({name})'
+    return str(exc) if isinstance(exc, ValueError) else name
 
 
 def update(**values):

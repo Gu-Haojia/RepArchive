@@ -129,3 +129,19 @@ class ExportTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SafeErrorTest(unittest.TestCase):
+    def test_messages_explain_cause_without_leaking_request(self):
+        import socket
+        from urllib.error import HTTPError, URLError
+        secret = 'https://api.example/path?token=secret'
+        self.assertIn('重新登录', app.safe_error(HTTPError(secret, 401, 'x', None, None)))
+        self.assertEqual(app.safe_error(HTTPError(secret, 404, 'x', None, None)), 'HTTP 404')
+        self.assertIn('HTTP 503', app.safe_error(HTTPError(secret, 503, 'x', None, None)))
+        self.assertIn('SSL', app.safe_error(URLError('unknown url type: https')))
+        self.assertIn('DNS', app.safe_error(URLError(socket.gaierror(8, 'nodename nor servname provided'))))
+        self.assertIn('超时', app.safe_error(TimeoutError('timed out')))
+        self.assertIn('空间', app.safe_error(OSError(28, 'No space left on device', '/private/place')))
+        for exc in (HTTPError(secret, 401, 'x', None, None), URLError(OSError('to ' + secret)), OSError(13, 'denied', '/private/place')):
+            self.assertNotIn('secret', app.safe_error(exc));self.assertNotIn('/private/place', app.safe_error(exc))

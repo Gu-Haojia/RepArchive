@@ -223,5 +223,23 @@ class WebUITest(unittest.TestCase):
             self.assertFalse(self.controller.bridge.config.exists())
             self.controller.auth('sns-cancel',{})
 
+    def test_rejected_session_is_flagged_until_next_login(self):
+        from urllib.error import HTTPError
+        self.controller.token_path.write_text('stored-session-token-0000')
+        rejected = HTTPError('https://api.example/private', 401, 'Unauthorized', None, None)
+        with patch.object(site, 'export', side_effect=rejected):
+            self.controller.start('export');self.controller.worker.join(5)
+        self.assertEqual(self.controller.job['state'], 'failed')
+        self.assertIn('重新登录', self.controller.job['detail'])
+        self.assertNotIn('api.example', self.controller.job['detail'])
+        status = json.loads(self.request('/api/status')[2])
+        self.assertTrue(status['session']['invalid']);self.assertTrue(status['environment']['https'])
+        # The flag survives a restart and is cleared by a fresh login.
+        restarted = webui.Controller(self.root, self.controller.state_dir)
+        self.assertTrue(restarted.session_invalid)
+        user = type('User', (), {'user_id': 'u', 'display_name': 'n'})()
+        restarted.store_token('fresh-session-token-000000', user)
+        self.assertFalse(restarted.session_invalid);self.assertFalse(self.controller.session_invalid)
+
 
 if __name__ == '__main__':unittest.main()

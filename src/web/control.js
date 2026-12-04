@@ -1,101 +1,323 @@
 'use strict';
 (() => {
-  const $=s=>document.querySelector(s);
-  let state=null,csrf='',busy=false,initialized=false,serverClosed=false,toastTimer,refreshTicket=0,attempt='',lastActiveJob='';
-  const names={export:'更新资源',generate:'生成页面',verify:'资源校验'};
-  const states={starting:'准备中',authenticating:'验证会话',exporting:'读取内容',downloading:'保存媒体',rendering:'生成页面',verifying:'校验媒体',complete:'完成',partial:'含未完成项',failed:'失败',cancelled:'已停止'};
-  const node=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
-  function toast(text,ok=false){clearTimeout(toastTimer);$('#toast').textContent=text;$('#toast').classList.toggle('success',ok);$('#toast').hidden=false;toastTimer=setTimeout(()=>$('#toast').hidden=true,9000);}
-  async function post(path,data={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(data)});const result=await r.json();if(!r.ok)throw Error(result.error||'操作失败');return result;}
-  function updateControls(){
-    const locked=busy||serverClosed||state?.busy||state?.session.busy;
-    document.querySelectorAll('button[type=submit],[data-provider],[data-auth],[data-job],[data-remove-library]').forEach(b=>b.disabled=!!locked);
-    $('#cancel').disabled=busy||serverClosed;$('#shutdown').disabled=busy||serverClosed;$('#clear-history').disabled=busy||serverClosed||!state?.history.length;
+  const $ = s => document.querySelector(s), $$ = s => document.querySelectorAll(s);
+  const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+  const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
+  const fmt = value => typeof value === 'number' ? value.toLocaleString('zh-CN') : '—';
+
+  const kinds = {export: '更新资源', generate: '生成页面', verify: '资源校验'};
+  const states = {starting: '准备中', authenticating: '验证会话', exporting: '读取内容', downloading: '保存媒体', rendering: '生成页面', verifying: '校验媒体', complete: '完成', partial: '含未完成项', failed: '失败', cancelled: '已停止'};
+  const tones = {complete: 'ok', partial: 'warn', failed: 'bad'};
+  const pages = {
+    export: ['导出任务', '选择保存位置，导出资源并生成浏览页面。'],
+    library: ['备份库', '管理已导出的资源和页面。'],
+    account: ['账号与设置', '登录 Replive 账号，设置默认保存位置。'],
+  };
+  const baseTitle = document.title, HISTORY_PREVIEW = 5;
+
+  let state = null, csrf = '', busy = false, initialized = false, serverClosed = false, offline = false, failures = 0;
+  let refreshTicket = 0, attempt = '', lastActiveJob = '', tab = 'export', showAllHistory = false, needsLogin = null;
+  let lastHistory = '', lastLibrary = '', lastNotices = '';
+
+  // ---- 基础：请求、提示、确认 ----
+  async function request(path, options) {
+    let response;
+    try { response = await fetch(path, options); } catch { throw Error('无法连接控制台服务，它可能已经关闭。'); }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(result.error || '操作失败');
+    return result;
   }
-  async function action(fn){if(busy||serverClosed)return;busy=true;updateControls();try{await fn();if(!serverClosed)await refresh();}catch(e){toast(e.message);}finally{busy=false;updateControls();}}
-  function selectTab(tab){
-    document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.tab').forEach(s=>s.classList.toggle('active',s.id==='tab-'+tab));
-    $('#page-title').textContent={export:'导出任务',library:'备份库',account:'账号与设置'}[tab];
-    $('#page-description').textContent={export:'选择保存位置，导出资源并生成浏览页面。',library:'管理已导出的资源和页面。',account:'登录 Replive 账号，设置默认保存位置。'}[tab];
+  const post = (path, data = {}) => request(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf}, body: JSON.stringify(data)});
+
+  // 成功提示自动消失；错误保留到用户关闭，避免来不及看。
+  function toast(text, tone = 'bad') {
+    if (tone === true) tone = 'ok';
+    const box = $('#toasts');
+    // 模态对话框位于顶层，提示要放进去才不会被遮罩盖住。
+    (document.querySelector('dialog[open]') || document.body).append(box);
+    for (const old of [...box.children]) if (old.firstChild.textContent === text) old.remove();
+    const item = node('div', 'toast ' + tone), close = node('button', '', '×');
+    item.setAttribute('role', tone === 'bad' ? 'alert' : 'status');
+    close.type = 'button'; close.setAttribute('aria-label', '关闭提示'); close.onclick = () => item.remove();
+    item.append(node('span', '', text), close); box.append(item);
+    while (box.children.length > 3) box.firstChild.remove();
+    if (tone !== 'bad') setTimeout(() => item.remove(), 4500);
   }
-  document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>selectTab(b.dataset.tab));
-  function preview(id){return '/preview/'+id+'/index.html';}
-  function dateTime(value){
-    const date=new Date(value);if(!value||Number.isNaN(date.getTime()))return '未记录';
-    const pad=n=>String(n).padStart(2,'0');
-    return date.getFullYear()+'-'+pad(date.getMonth()+1)+'-'+pad(date.getDate())+' '+pad(date.getHours())+':'+pad(date.getMinutes())+':'+pad(date.getSeconds());
+  const clearToasts = () => $('#toasts').replaceChildren();
+  $$('dialog').forEach(d => d.addEventListener('close', () => document.body.append($('#toasts'))));
+
+  function confirmAction({title, body, label}) {
+    const d = $('#confirm-dialog');
+    $('#confirm-title').textContent = title; $('#confirm-body').textContent = body; $('#confirm-ok').textContent = label; d.returnValue = '';
+    return new Promise(resolve => { d.addEventListener('close', () => resolve(d.returnValue === 'ok'), {once: true}); d.showModal(); });
   }
-  function duration(job,running=false){
-    const start=Date.parse(job.started),end=job.finished?Date.parse(job.finished):running?Date.now():NaN;
-    if(!Number.isFinite(start)||!Number.isFinite(end)||end<start)return '未记录';
-    let seconds=Math.floor((end-start)/1000);if(!seconds)return '不足1秒';
-    const hours=Math.floor(seconds/3600);seconds%=3600;const minutes=Math.floor(seconds/60);seconds%=60;
-    return (hours?hours+'小时 ':'')+(minutes?minutes+'分 ':'')+seconds+'秒';
+
+  function updateControls() {
+    const locked = busy || serverClosed || state?.busy || state?.session.busy;
+    $$('main button[type=submit], [data-provider], [data-auth], [data-job], [data-lock]').forEach(b => b.disabled = !!locked);
+    $('#cancel').disabled = busy || serverClosed;
+    $('#shutdown').disabled = busy || serverClosed;
+    $('#clear-history').disabled = busy || serverClosed || !state?.history.length;
   }
-  function jobTimes(job){
-    const times=node('div','history-times');
-    for(const [label,value] of [['开始',job.started],['结束',job.finished]]){
-      const item=node('span'),time=node('time','',dateTime(value));if(value)time.dateTime=value;item.append(label+' ',time);times.append(item);
+  async function action(fn) {
+    if (busy || serverClosed) return;
+    busy = true; updateControls();
+    try { await fn(); } catch (e) { toast(e.message); }
+    try { if (!serverClosed) await refresh(); } catch { /* 轮询会继续重试并提示离线 */ }
+    busy = false; updateControls();
+  }
+
+  // ---- 导航 ----
+  function selectTab(name, remember = true) {
+    if (serverClosed) return;
+    tab = pages[name] ? name : 'export';
+    $$('nav button').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+    $$('.tab').forEach(s => s.classList.toggle('active', s.id === 'tab-' + tab));
+    [$('#page-title').textContent, $('#page-description').textContent] = pages[tab];
+    if (remember) history.replaceState(null, '', tab === 'export' ? location.pathname : '#' + tab);
+    renderNotices();
+  }
+  $$('nav button').forEach(b => b.onclick = () => selectTab(b.dataset.tab));
+  $('#session-badge').onclick = () => selectTab('account');
+  window.addEventListener('hashchange', () => selectTab(location.hash.slice(1), false));
+
+  // ---- 格式化 ----
+  function when(value) {
+    const date = new Date(value); if (!value || Number.isNaN(date.getTime())) return '时间未记录';
+    const pad = n => String(n).padStart(2, '0'), now = new Date(), midnight = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const days = Math.round((midnight(now) - midnight(date)) / 864e5), time = pad(date.getHours()) + ':' + pad(date.getMinutes());
+    if (days === 0) return '今天 ' + time;
+    if (days === 1) return '昨天 ' + time;
+    return (date.getFullYear() === now.getFullYear() ? '' : date.getFullYear() + '年') + (date.getMonth() + 1) + '月' + date.getDate() + '日 ' + time;
+  }
+  function timeNode(value) {
+    const time = node('time', '', when(value));
+    if (value) { time.dateTime = value; time.title = new Date(value).toLocaleString('zh-CN'); }
+    return time;
+  }
+  function duration(job, running = false) {
+    const start = Date.parse(job.started), end = job.finished ? Date.parse(job.finished) : running ? Date.now() : NaN;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '';
+    let seconds = Math.floor((end - start) / 1000); if (!seconds) return '不足 1 秒';
+    const hours = Math.floor(seconds / 3600); seconds %= 3600; const minutes = Math.floor(seconds / 60); seconds %= 60;
+    return (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + seconds + ' 秒';
+  }
+  function size(bytes) {
+    if (typeof bytes !== 'number') return '—';
+    for (const [unit, scale] of [['GB', 2 ** 30], ['MB', 2 ** 20], ['KB', 2 ** 10]]) if (bytes >= scale) return (bytes / scale).toFixed(bytes >= scale * 100 ? 0 : 1) + ' ' + unit;
+    return bytes + ' B';
+  }
+
+  // ---- 渲染 ----
+  function renderNotices() {
+    const items = [];
+    if (serverClosed) { /* 已有专门的关闭页面 */ }
+    else if (offline) items.push({tone: 'bad', text: '无法连接控制台服务，它可能已经关闭。重新运行启动脚本后，这个页面会自动恢复。'});
+    else if (state) {
+      if (state.environment?.https === false) items.push({tone: 'bad', text: '本机 Python 无法加载 SSL 模块，登录和导出等联网操作都会失败。请修复 Python 环境（例如装回它依赖的 OpenSSL），然后重新启动控制台。'});
+      if (state.session.invalid) items.push({tone: 'warn', text: '登录会话已失效。重新登录后即可继续导出，已有的备份不受影响。', label: tab === 'account' ? '' : '重新登录'});
+      else if (!state.session.saved && tab !== 'account') items.push({tone: '', text: '还没有登录 Replive 账号，登录后才能导出。', label: '去登录'});
     }
-    times.append(node('span','','耗时 '+duration(job)));return times;
+    const signature = JSON.stringify(items); if (signature === lastNotices) return; lastNotices = signature;
+    $('#notices').replaceChildren(...items.map(item => {
+      const box = node('div', 'notice ' + item.tone); box.setAttribute('role', 'status'); box.append(node('p', '', item.text));
+      if (item.label) { const b = node('button', 'button', item.label); b.type = 'button'; b.onclick = () => selectTab('account'); box.append(b); }
+      return box;
+    }));
   }
-  function renderJob(){
-    $('#current-task').hidden=!state?.busy||!state.job;if(!state?.busy||!state.job)return;
-    const j=state.job;$('#job-state').textContent=states[j.state]||j.state;$('#job-detail').textContent=j.detail;$('#job-kind').textContent=names[j.kind];$('#job-path').textContent=j.output;$('#job-time').textContent='开始 '+dateTime(j.started)+' · 已运行 '+duration(j,true);if(j.started)$('#job-time').dateTime=j.started;
-    const done=j.media_done||0,total=j.media_total||0;$('#job-count').textContent=total?done+' / '+total+' 个文件':j.pages?'已读取 '+j.pages+' 页':'';
-    if(total){$('#progress').max=total;$('#progress').value=done;}else $('#progress').removeAttribute('value');
+
+  function renderSession() {
+    const s = state.session, name = s.account?.display_name || '';
+    setText($('#session-text'), s.invalid ? '会话已失效' : name ? '已登录 · ' + name : s.saved ? '已保存会话' : '尚未登录');
+    $('#session-badge .dot').className = 'dot ' + (s.invalid ? 'warn' : s.saved ? 'ok' : '');
+    setText($('#identity-name'), name || (s.saved ? '已保存的会话' : '尚未登录'));
+    setText($('#identity-initial'), Array.from(name)[0] || '?');
+    setText($('#auth-detail'), s.detail);
+    $('#identity-actions').hidden = !s.saved;
+    // 只在状态变化时调整折叠，避免覆盖用户自己展开或收起的选择。
+    const required = !s.saved || !!s.invalid;
+    if (required !== needsLogin) {
+      needsLogin = required; $('#login-box').open = required; $('#login-box').classList.toggle('required', required);
+      $('#login-summary').textContent = '重新登录或切换账号';
+    }
   }
-  async function startJob(data){
-    const result=await post('/api/jobs',data);++refreshTicket;state.job=result.job;state.busy=true;lastActiveJob=result.job.id;renderJob();updateControls();
+
+  function renderJob() {
+    const running = !!(state?.busy && state.job);
+    $('#current-task').hidden = !running;
+    if (!running) { document.title = baseTitle; return; }
+    const j = state.job, done = j.media_done || 0, total = j.media_total || 0, bar = $('#progress');
+    // 文件计数只在保存或校验媒体时有意义；其他阶段的工作量未知，显示为进行中。
+    const counting = total > 0 && ['downloading', 'verifying'].includes(j.state);
+    const percent = counting ? Math.floor(done / total * 100) : null;
+    setText($('#job-kind'), kinds[j.kind] || j.kind);
+    setText($('#job-state'), states[j.state] || j.state);
+    setText($('#job-detail'), j.detail || '');
+    setText($('#job-path'), j.output);
+    setText($('#job-count'), counting ? `${fmt(done)} / ${fmt(total)} 个文件（${percent}%）` : j.state === 'exporting' && j.pages ? `已读取 ${j.pages} 页` : '');
+    setText($('#job-time'), '已运行 ' + (duration(j, true) || '—'));
+    bar.classList.toggle('indeterminate', percent === null);
+    bar.firstElementChild.style.width = percent === null ? '' : percent + '%';
+    if (percent === null) bar.removeAttribute('aria-valuenow'); else bar.setAttribute('aria-valuenow', percent);
+    document.title = (percent === null ? '进行中' : percent + '%') + ' · ' + baseTitle;
   }
-  $('#export-form').onsubmit=e=>{e.preventDefault();action(async()=>{if(!state.session.saved){selectTab('account');toast('请先登录。');return;}await post('/api/settings',{output:$('#output').value});await startJob({kind:'export',output:$('#output').value});});};
-  $('#settings-form').onsubmit=e=>{e.preventDefault();action(async()=>{await post('/api/settings',{output:$('#default-output').value});$('#output').value=$('#default-output').value;toast('保存位置已更新。',true);});};
-  $('#sms-form').onsubmit=e=>{e.preventDefault();action(async()=>{await post('/api/auth/send',{country:$('#country').value,phone:$('#phone').value});clearSNS();toast('验证码已发送。',true);});};
-  $('#login-form').onsubmit=e=>{e.preventDefault();action(async()=>{try{await post('/api/auth/login',{code:$('#code').value});$('#phone').value='';clearSNS();toast('登录成功。',true);}finally{$('#code').value='';}});};
-  $('#token-form').onsubmit=e=>{e.preventDefault();action(async()=>{try{await post('/api/auth/token',{token:$('#token').value});clearSNS();toast('会话已导入。',true);}finally{$('#token').value='';}});};
-  function clearSNS(){attempt='';$('#sns-login').hidden=true;$('#sns-callback').value='';$('#sns-open').removeAttribute('href');}
-  document.querySelectorAll('[data-provider]').forEach(b=>b.onclick=()=>action(async()=>{
-    clearSNS();clearTimeout(toastTimer);$('#toast').hidden=true;
-    const result=await post('/api/auth/sns-start',{provider:b.dataset.provider});attempt=result.attempt;
-    $('#sns-title').textContent=(result.provider==='google'?'Google':'X / Twitter')+' 登录';$('#sns-open').href=result.auth_url;$('#sns-callback').value='';$('#sns-login').hidden=false;
-    $('#sns-instructions').textContent=result.automatic_callback?'在系统浏览器完成登录，授权结果会自动返回。':'此环境需要手动粘贴登录回调地址。';
-    $('#sns-login details').open=!result.automatic_callback;
+
+  function renderHistory() {
+    const signature = JSON.stringify(state.history) + showAllHistory; if (signature === lastHistory) return; lastHistory = signature;
+    const list = $('#history'), jobs = [...state.history].reverse();
+    list.replaceChildren();
+    for (const j of showAllHistory ? jobs : jobs.slice(0, HISTORY_PREVIEW)) {
+      const tone = tones[j.state] || '', row = node('div', 'history-row ' + tone), kind = node('div', 'history-kind'), copy = node('div', 'history-copy');
+      const facts = [j.summary ? `${fmt(j.summary.messages)} 条消息 · ${fmt(j.summary.mediaFiles)} 个媒体` : '', duration(j) && '耗时 ' + duration(j)].filter(Boolean);
+      kind.append(node('b', '', kinds[j.kind] || j.kind), timeNode(j.started));
+      copy.append(node('div', 'history-detail', j.detail), node('span', 'history-sub', facts.join(' · ')));
+      row.append(kind, copy, node('span', 'chip ' + tone, states[j.state] || j.state)); list.append(row);
+    }
+    if (!jobs.length) list.append(node('p', 'empty', '还没有任务记录。完成一次导出后，结果会显示在这里。'));
+    $('#history-more').hidden = jobs.length <= HISTORY_PREVIEW;
+    $('#history-more').textContent = showAllHistory ? '收起' : `显示全部 ${jobs.length} 条`;
+  }
+  $('#history-more').onclick = () => { showAllHistory = !showAllHistory; renderHistory(); };
+
+  const preview = (id, file = 'index.html') => '/preview/' + id + '/' + encodeURIComponent(file);
+  function link(cls, label, href) { const a = node('a', cls, label); a.href = href; a.target = '_blank'; a.rel = 'noopener'; return a; }
+  function libraryButton(label, kind, id, cls = 'button') {
+    const b = node('button', cls, label); b.type = 'button'; b.dataset.job = kind; b.onclick = () => action(() => startJob({kind, library: id})); return b;
+  }
+  function renderLibraries() {
+    const signature = JSON.stringify(state.libraries); if (signature === lastLibrary) return; lastLibrary = signature;
+    const grid = $('#libraries'); grid.replaceChildren();
+    for (const lib of state.libraries) {
+      const card = node('article', 'panel library-card'), head = node('div', 'library-head'), stats = node('div', 'statistics'), actions = node('div', 'actions'), foot = node('div', 'library-foot');
+      head.append(node('h3', '', lib.name));
+      if (lib.verified) head.append(node('span', 'chip ' + (lib.verified.ok ? 'ok' : 'warn'), lib.verified.ok ? `校验通过 · ${fmt(lib.verified.media_files)} 个媒体` : '校验发现异常'));
+      if (lib.summary.missing) head.append(node('span', 'chip warn', `${fmt(lib.summary.missing)} 项附件缺失`));
+      for (const [value, label] of [[fmt(lib.summary.rooms), '聊天'], [fmt(lib.summary.messages), '消息'], [fmt(lib.summary.answers), '回答视频'], [size(lib.summary.mediaBytes), '媒体占用']]) {
+        const block = node('div'); block.append(node('strong', '', value), node('small', '', label)); stats.append(block);
+      }
+      if (lib.generated) actions.append(link('button primary', '打开页面 ↗', preview(lib.id)));
+      actions.append(libraryButton('更新资源', 'export', lib.id, lib.generated ? 'button' : 'button primary'), libraryButton('校验资源', 'verify', lib.id), libraryButton('生成页面', 'generate', lib.id));
+      if (lib.generated) for (const [file, label] of [['导出报告.json', '导出报告'], ['缺失资源.json', '缺失资源'], ['备份说明.md', '文件说明']]) foot.append(link('text-button', label, preview(lib.id, file)));
+      if (lib.verified && !lib.verified.ok) foot.append(link('text-button', '校验报告', preview(lib.id, '校验报告.json')));
+      const remove = node('button', 'text-button danger', '从备份库移除'); remove.type = 'button'; remove.dataset.lock = '';
+      remove.onclick = async () => {
+        if (!await confirmAction({title: `移除“${lib.name}”？`, body: '只是不再显示在备份库里，磁盘上的文件会原样保留，以后可以用“添加已有备份”加回来。', label: '移除'})) return;
+        action(async () => { await post('/api/libraries/remove', {library: lib.id}); toast('已从备份库移除，文件保留。', true); });
+      };
+      foot.append(remove); card.append(head, node('div', 'library-path', lib.path), stats, actions, foot); grid.append(card);
+    }
+    if (!state.libraries.length) grid.append(node('div', 'panel empty', '还没有备份。在“导出任务”里完成一次导出，或者点击“添加已有备份”登记已有的备份文件夹。'));
+  }
+
+  function outputHint() {
+    if (!state) return;
+    const value = $('#output').value.trim().replace(/(.)[\\/]+$/, '$1'), known = state.libraries.some(lib => lib.path === value);
+    setText($('#output-hint'), !value ? '' : known ? '这个位置已有备份：只下载新增内容，已下载的资源直接复用。' : '将在这个位置保存备份；如果文件夹里已有备份，会在它的基础上更新。');
+  }
+  $('#output').addEventListener('input', outputHint);
+
+  function renderClosed() {
+    $$('.tab').forEach(s => s.classList.remove('active')); $$('nav button').forEach(b => { b.disabled = true; b.removeAttribute('aria-current'); });
+    $('#current-task').hidden = true; $('#closed').hidden = false; $('#session-badge').disabled = true;
+    $('#page-title').textContent = 'RepArchive'; $('#page-description').textContent = '';
+    setText($('#session-text'), '服务已关闭'); $('#session-badge .dot').className = 'dot'; document.title = baseTitle; renderNotices();
+  }
+
+  // ---- 任务 ----
+  async function startJob(data) {
+    if (data.kind === 'export' && (!state.session.saved || state.session.invalid)) {
+      selectTab('account'); toast(state.session.invalid ? '登录会话已失效，请先重新登录。' : '请先登录。'); return;
+    }
+    if (data.output) await post('/api/settings', {output: data.output});
+    const result = await post('/api/jobs', data);
+    ++refreshTicket; state.job = result.job; state.busy = true; lastActiveJob = result.job.id; renderJob(); updateControls();
+  }
+  $('#export-form').onsubmit = e => { e.preventDefault(); action(() => startJob({kind: 'export', output: $('#output').value})); };
+  $('#cancel').onclick = () => action(() => post('/api/jobs/cancel'));
+  $('#clear-history').onclick = () => action(async () => { await post('/api/jobs/history/clear'); toast('任务记录已清除。', true); });
+
+  // ---- 账号 ----
+  function clearSNS() { attempt = ''; $('#sns-login').hidden = true; $('#sns-callback').value = ''; $('#sns-open').removeAttribute('href'); }
+  $$('[data-provider]').forEach(b => b.onclick = () => action(async () => {
+    clearSNS(); clearToasts();
+    const result = await post('/api/auth/sns-start', {provider: b.dataset.provider}); attempt = result.attempt;
+    $('#sns-title').textContent = (result.provider === 'google' ? 'Google' : 'X / Twitter') + ' 登录'; $('#sns-open').href = result.auth_url; $('#sns-login').hidden = false;
+    $('#sns-instructions').textContent = result.automatic_callback ? '在系统浏览器完成登录，授权结果会自动返回。' : '此环境需要手动粘贴登录回调地址。';
+    $('#sns-login details').open = !result.automatic_callback;
   }));
-  $('#sns-system-open').onclick=()=>action(()=>post('/api/auth/sns-open',{attempt}));
-  $('#sns-form').onsubmit=e=>{e.preventDefault();action(async()=>{try{await post('/api/auth/sns-finish',{attempt,callback:$('#sns-callback').value});clearSNS();toast('登录成功。',true);}finally{$('#sns-callback').value='';}});};
-  $('#sns-cancel').onclick=()=>action(async()=>{await post('/api/auth/sns-cancel');clearSNS();});
-  document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>action(async()=>{await post('/api/auth/'+b.dataset.auth);clearSNS();toast(b.dataset.auth==='forget'?'已退出登录。':'检查完成。',true);}));
-  $('#clear-history').onclick=()=>action(async()=>{await post('/api/jobs/history/clear');toast('最近任务已清除。',true);});
-  $('#cancel').onclick=()=>action(()=>post('/api/jobs/cancel'));
-  $('#shutdown').onclick=()=>action(async()=>{await post('/api/shutdown');serverClosed=true;$('#session-badge').textContent='服务已关闭';$('#current-task').hidden=true;toast('服务已关闭。',true);});
-  function libraryButton(label,kind,id){const b=node('button','secondary',label);b.dataset.job=kind;b.onclick=()=>action(()=>startJob({kind,library:id}));return b;}
-  function renderLibraries(){
-    const grid=$('#libraries');grid.replaceChildren();for(const lib of state.libraries){
-      const p=node('article','panel library-card');p.append(node('h3','',lib.name),node('div','library-path',lib.path));const stats=node('div','statistics');
-      for(const [value,label] of [[lib.summary.rooms??'—','聊天'],[lib.summary.messages??'—','消息'],[lib.summary.answers??'—','回答视频']]){const block=node('div');block.append(node('strong','',value),node('small','',label));stats.append(block);}p.append(stats);
-      const actions=node('div','actions');if(lib.generated){const a=node('a','primary','打开页面 ↗');a.href=preview(lib.id);a.target='_blank';a.rel='noopener';actions.append(a);}
-      actions.append(libraryButton('生成页面','generate',lib.id),libraryButton('校验资源','verify',lib.id),libraryButton('更新资源','export',lib.id));
-      const remove=node('button','secondary library-remove','移除');remove.dataset.removeLibrary=lib.id;remove.title='从备份库移除，保留文件';remove.onclick=()=>action(async()=>{await post('/api/libraries/remove',{library:lib.id});toast('已从备份库移除，文件保留。',true);});actions.append(remove);p.append(actions);
-      if(lib.generated){const reports=node('div','actions');for(const [file,label] of [['导出报告.json','导出报告'],['缺失资源.json','缺失资源'],['备份说明.md','文件说明']]){const a=node('a','text-button',label);a.href='/preview/'+lib.id+'/'+encodeURIComponent(file);a.target='_blank';a.rel='noopener';reports.append(a);}p.append(reports);}
-      if(lib.verified)p.append(node('p','muted',lib.verified.ok?'✓ 校验通过 · '+lib.verified.media_files+' 个媒体':'校验存在异常，请查看校验报告'));grid.append(p);
-    }if(!state.libraries.length)grid.append(node('div','panel muted','暂无备份。'));
+  $('#sns-system-open').onclick = () => action(() => post('/api/auth/sns-open', {attempt}));
+  $('#sns-form').onsubmit = e => { e.preventDefault(); action(async () => { try { await post('/api/auth/sns-finish', {attempt, callback: $('#sns-callback').value}); clearSNS(); toast('登录成功。', true); } finally { $('#sns-callback').value = ''; } }); };
+  $('#sns-cancel').onclick = () => action(async () => { await post('/api/auth/sns-cancel'); clearSNS(); });
+  $('#sms-form').onsubmit = e => { e.preventDefault(); action(async () => { await post('/api/auth/send', {country: $('#country').value, phone: $('#phone').value}); clearSNS(); toast('验证码已发送，请查看短信。', true); $('#code').focus(); }); };
+  $('#login-form').onsubmit = e => { e.preventDefault(); action(async () => { try { await post('/api/auth/login', {code: $('#code').value}); $('#phone').value = ''; clearSNS(); toast('登录成功。', true); } finally { $('#code').value = ''; } }); };
+  $('#token-form').onsubmit = e => { e.preventDefault(); action(async () => { try { await post('/api/auth/token', {token: $('#token').value}); clearSNS(); toast('会话已导入。', true); } finally { $('#token').value = ''; } }); };
+  const authDone = {check: '会话有效。', preflight: '短信接口可用。'};
+  $$('[data-auth]').forEach(b => b.onclick = () => action(async () => { await post('/api/auth/' + b.dataset.auth); clearSNS(); toast(authDone[b.dataset.auth], true); }));
+  $('#logout').onclick = async () => {
+    if (!await confirmAction({title: '退出登录？', body: '会删除本机保存的 Replive 会话，下次导出前需要重新登录。已导出的文件不受影响。', label: '退出登录'})) return;
+    action(async () => { await post('/api/auth/forget'); clearSNS(); toast('已退出登录。', true); });
+  };
+
+  // ---- 设置与服务 ----
+  $('#settings-form').onsubmit = e => { e.preventDefault(); action(async () => { await post('/api/settings', {output: $('#default-output').value}); $('#output').value = $('#default-output').value; outputHint(); toast('默认保存位置已更新。', true); }); };
+  $('#shutdown').onclick = async () => {
+    const body = state?.busy ? '正在运行的任务会被停止，已保存的数据会保留，下次可以继续。' : '控制台会停止运行。登录会话和导出文件都会保留。';
+    if (!await confirmAction({title: '关闭服务？', body, label: '关闭服务'})) return;
+    action(async () => { await post('/api/shutdown'); serverClosed = true; clearToasts(); renderClosed(); });
+  };
+
+  // ---- 文件夹选择 ----
+  const dialog = $('#folder-dialog'), trim = path => path.replace(/(.)[\\/]+$/, '$1');
+  const folderModes = {
+    output: {title: '选择保存位置', select: '使用此位置', field: '#output'},
+    default: {title: '选择默认保存位置', select: '使用此位置', field: '#default-output'},
+    import: {title: '添加已有备份', select: '添加此文件夹', hint: '进入备份文件夹本身（里面有 index.html 和 _data 文件夹），再点击“添加此文件夹”。'},
+  };
+  let parent = '', current = '', chooseMode = 'output';
+  async function folders(path, fallback = false) {
+    const v = await request('/api/folders?path=' + encodeURIComponent(path) + (fallback ? '&fallback=1' : ''));
+    current = v.path; parent = v.parent; $('#folder-path').value = v.path; $('#folder-up').disabled = v.parent === v.path;
+    const list = $('#folder-list'); list.replaceChildren(); list.scrollTop = 0;
+    for (const name of v.directories) { const b = node('button', '', name); b.type = 'button'; b.onclick = () => action(() => folders(trim(current) + '/' + name)); list.append(b); }
+    if (!v.directories.length) list.append(node('p', 'empty', '这里没有子文件夹。'));
   }
-  let lastLibrary='';
-  async function refresh(){
-    const ticket=++refreshTicket,response=await fetch('/api/status');if(!response.ok)throw Error('无法读取控制台状态');const snapshot=await response.json();if(ticket!==refreshTicket)return;
-    state=snapshot;csrf=state.csrf;if(!initialized){$('#output').value=state.settings.output;$('#default-output').value=state.settings.output;initialized=true;}
-    $('#session-badge').textContent=state.session.account?.display_name?'已登录 · '+state.session.account.display_name:state.session.saved?'已保存会话':'尚未登录';$('#auth-detail').textContent=state.session.detail;renderJob();
-    if(state.busy&&state.job)lastActiveJob=state.job.id;
-    else if(lastActiveJob&&state.job?.id===lastActiveJob&&state.job.finished){toast(state.job.detail,state.job.state==='complete');lastActiveJob='';}
-    if(attempt&&['expired','failed','cancelled','complete'].includes(state.session.sns?.state)){const result=state.session.sns;clearSNS();toast(result.detail,result.state==='complete');}
-    const history=$('#history');history.replaceChildren();for(const j of [...state.history].reverse()){const row=node('div','history-row'),copy=node('div','history-copy');copy.append(node('div','',j.detail),jobTimes(j));row.append(node('strong','',names[j.kind]||j.kind),copy,node('span','history-state',states[j.state]||j.state));history.append(row);}if(!state.history.length)history.append(node('p','muted','暂无已完成任务。'));
-    const signature=JSON.stringify(state.libraries);if(signature!==lastLibrary){renderLibraries();lastLibrary=signature;}updateControls();
+  async function openFolder(mode) {
+    chooseMode = mode; const m = folderModes[mode], start = trim((m.field && $(m.field).value.trim()) || state.settings.output);
+    $('#folder-title').textContent = m.title; $('#folder-select').textContent = m.select;
+    $('#folder-hint').textContent = m.hint || '备份会保存在当前文件夹下这个名称的子文件夹里，不存在时自动创建。要直接使用当前文件夹，请把名称留空。';
+    $('#folder-name-field').hidden = mode === 'import';
+    $('#folder-name').value = start.split(/[\\/]/).pop() || 'reparchive-backup';
+    await folders(start.replace(/[\\/][^\\/]*$/, '') || '/', true); dialog.showModal();
   }
-  const dialog=$('#folder-dialog');let parent='',current='',chooseMode='output';
-  async function folders(path,fallback=false){const r=await fetch('/api/folders?path='+encodeURIComponent(path)+(fallback?'&fallback=1':'')),v=await r.json();if(!r.ok)throw Error(v.error);current=v.path;parent=v.parent;$('#folder-path').value=v.path;$('#folder-list').replaceChildren();for(const name of v.directories){const b=node('button','','▱  '+name);b.onclick=()=>action(()=>folders(current+'/'+name));$('#folder-list').append(b);}}
-  async function openFolder(mode){chooseMode=mode;$('#folder-dialog h2').textContent=mode==='import'?'选择已有备份':'选择父文件夹';$('#folder-select').textContent=mode==='import'?'添加备份':'使用此位置';$('#folder-name').value=mode==='import'?'':'reparchive-backup';await folders(state.settings.output.replace(/[\\/][^\\/]+$/,''),true);dialog.showModal();}
-  $('#browse').onclick=()=>action(()=>openFolder('output'));$('#import').onclick=()=>action(()=>openFolder('import'));$('#folder-close').onclick=()=>dialog.close();$('#folder-up').onclick=()=>action(()=>folders(parent));
-  $('#folder-path-form').onsubmit=e=>{e.preventDefault();action(()=>folders($('#folder-path').value));};
-  $('#folder-select').onclick=()=>action(async()=>{const name=$('#folder-name').value.trim();if(/[\\/]/.test(name)||name==='..'||name==='.')throw Error('请填写单个文件夹名称。');const value=current+(name?'/'+name:'');if(chooseMode==='import'){await post('/api/libraries/import',{path:value});toast('备份已添加。',true);}else $('#output').value=value;dialog.close();});
-  refresh().catch(e=>toast(e.message));setInterval(()=>{if(!serverClosed&&!busy)refresh().catch(()=>{});},1500);
+  $$('[data-browse]').forEach(b => b.onclick = () => action(() => openFolder(b.dataset.browse)));
+  $('#import').onclick = () => action(() => openFolder('import'));
+  $('#folder-close').onclick = () => dialog.close();
+  $('#folder-up').onclick = () => action(() => folders(parent));
+  $('#folder-path-form').onsubmit = e => { e.preventDefault(); action(() => folders($('#folder-path').value)); };
+  $('#folder-select').onclick = () => action(async () => {
+    const name = chooseMode === 'import' ? '' : $('#folder-name').value.trim();
+    if (/[\\/]/.test(name) || name === '..' || name === '.') throw Error('请填写单个文件夹名称。');
+    const value = name ? trim(current) + '/' + name : current;
+    if (chooseMode === 'import') { await post('/api/libraries/import', {path: value}); toast('备份已添加。', true); }
+    else { $(folderModes[chooseMode].field).value = value; outputHint(); }
+    dialog.close();
+  });
+
+  // ---- 状态轮询 ----
+  async function refresh() {
+    const ticket = ++refreshTicket, snapshot = await request('/api/status'); if (ticket !== refreshTicket) return;
+    state = snapshot; csrf = state.csrf; offline = false; failures = 0;
+    if (!initialized) { $('#output').value = state.settings.output; $('#default-output').value = state.settings.output; initialized = true; }
+    renderSession(); renderJob();
+    if (state.busy && state.job) lastActiveJob = state.job.id;
+    else if (lastActiveJob && state.job?.id === lastActiveJob && state.job.finished) {
+      toast(state.job.detail, state.job.state === 'complete' ? 'ok' : state.job.state === 'cancelled' ? 'info' : 'bad'); lastActiveJob = '';
+    }
+    if (attempt && ['expired', 'failed', 'cancelled', 'complete'].includes(state.session.sns?.state)) { const result = state.session.sns; clearSNS(); toast(result.detail, result.state === 'complete'); }
+    renderHistory(); renderLibraries(); renderNotices(); outputHint(); updateControls();
+  }
+  function failed() { if (++failures >= 2 && !offline) { offline = true; renderNotices(); } }
+  selectTab(location.hash.slice(1), false);
+  refresh().catch(() => { failures = 1; failed(); });
+  setInterval(() => { if (!serverClosed && !busy) refresh().catch(failed); }, 1500);
 })();

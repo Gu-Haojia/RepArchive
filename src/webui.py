@@ -11,6 +11,7 @@ import subprocess
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit, parse_qs
 
 from export_replive import ROOT, JST, API, Cancelled, ext, json_write, safe_error, token_from_bytes
@@ -18,6 +19,14 @@ from phone_login import PhoneLogin
 from sns_login import SNSLogin
 from callback_bridge import CallbackBridge
 import archive_site as site
+
+try:
+    import ssl as _ssl  # noqa: F401  缺少时所有 HTTPS 请求都会失败，界面需要提前说明。
+    HTTPS_READY = True
+except ImportError:
+    HTTPS_READY = False
+
+SESSION_INVALID = '登录会话已失效，请重新登录'
 
 
 class Controller:
@@ -49,6 +58,8 @@ class Controller:
         self.restore_locations()
         self.account = site.read_json(self.state_dir / 'session.json', None)
         self.auth_detail = '已保存登录会话' if self.token_path.exists() else '尚未登录'
+        if self.session_invalid:
+            self.auth_detail = SESSION_INVALID
         # Discover an existing default backup once; removing it stays persistent.
         initial = Path(self.settings['output']).expanduser()
         if discover_default and self.has_backup(initial):
@@ -58,6 +69,19 @@ class Controller:
     @property
     def token_path(self):
         return self.state_dir / 'refresh_token.txt'
+
+    @property
+    def invalid_path(self):
+        return self.state_dir / 'session-invalid'
+
+    @property
+    def session_invalid(self):
+        return self.token_path.exists() and self.invalid_path.exists()
+
+    def mark_session_invalid(self):
+        """服务端拒绝了保存的会话。记录下来，重启后界面仍能提示重新登录。"""
+        self.invalid_path.touch(mode=0o600)
+        self.auth_detail = SESSION_INVALID
 
     def persist_settings(self):
         json_write(self.state_dir / 'settings.json', self.settings)
@@ -135,7 +159,8 @@ class Controller:
                              'report': {'accessible_complete': report.get('accessible_content_complete', False), 'limitations': report.get('limitations', [])},
                              'verified': site.read_json(root / '校验报告.json', None)})
             return {'application': 'reparchive-controller', 'csrf': self.csrf, 'settings': self.settings, 'libraries': libs,
-                    'session': {'saved': self.token_path.exists(), 'account': self.account, 'detail': self.auth_detail, 'busy': self.auth_busy, 'sns': sns_status, 'bridge': self.bridge.status()},
+                    'environment': {'https': HTTPS_READY},
+                    'session': {'saved': self.token_path.exists(), 'invalid': self.session_invalid, 'account': self.account, 'detail': self.auth_detail, 'busy': self.auth_busy, 'sns': sns_status, 'bridge': self.bridge.status()},
                     'job': self.job, 'busy': self.active(), 'history': self.history[-15:]}
 
     def store_token(self, token, user):
@@ -143,6 +168,7 @@ class Controller:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             stream.write(token)
         os.chmod(self.token_path, 0o600)
+        self.invalid_path.unlink(missing_ok=True)
         self.account = {'user_id': user.user_id, 'display_name': user.display_name}
         json_write(self.state_dir / 'session.json', self.account)
         self.auth_detail = '已登录'
@@ -185,7 +211,12 @@ class Controller:
             elif kind in ('token', 'check'):
                 self.sns.cancel()
                 token = token_from_bytes(values.get('token', '').encode()) if kind == 'token' else token_from_bytes(self.token_path.read_bytes())
-                user = API(token).rpc('user.v1.UserService/GetUserPrivate', ext.GetUserPrivateRequest(), ext.GetUserPrivateResponse).user
+                try:
+                    user = API(token).rpc('user.v1.UserService/GetUserPrivate', ext.GetUserPrivateRequest(), ext.GetUserPrivateResponse).user
+                except HTTPError as exc:
+                    if kind == 'check' and exc.code == 401:
+                        self.mark_session_invalid()
+                    raise
                 if not user.user_id:
                     raise ValueError('会话未能确认账号身份。')
                 self.store_token(token, user)
@@ -195,6 +226,7 @@ class Controller:
             elif kind == 'forget':
                 self.sns.cancel()
                 self.token_path.unlink(missing_ok=True)
+                self.invalid_path.unlink(missing_ok=True)
                 (self.state_dir / 'session.json').unlink(missing_ok=True)
                 self.account = None
                 self.auth_detail = '已清除本机保存的会话'
@@ -258,6 +290,8 @@ class Controller:
         except Cancelled:
             self.progress(state='cancelled', detail='任务已停止，可更新资源')
         except Exception as exc:
+            if kind == 'export' and isinstance(exc, HTTPError) and exc.code == 401:
+                self.mark_session_invalid()
             self.progress(state='failed', detail=safe_error(exc))
         finally:
             with self.lock:
