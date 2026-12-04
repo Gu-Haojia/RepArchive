@@ -301,7 +301,8 @@
     target.append(fragment);
     if (anchor?.message) {
       const row = [...target.querySelectorAll('.message-row')].find(node => node.dataset.message === anchor.message);
-      if (row) { keep(() => row.scrollIntoView({block: 'center'})); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1700); return; }
+      // scrollIntoView は祖先までまとめて動かすので、会話の中だけを動かす。
+      if (row) { keep(() => { target.scrollTop = row.offsetTop - (target.clientHeight - row.offsetHeight) / 2; }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1700); return; }
     }
     if (anchor?.date) {
       const dividers = [...target.querySelectorAll('.date-divider')], divider = dividers.find(node => node.dataset.date >= anchor.date) || dividers[dividers.length - 1];

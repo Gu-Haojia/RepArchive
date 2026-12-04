@@ -49,6 +49,8 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+/* ページ自体は動かさない。スクロールするのは一覧と会話だけにして、端での引っ張り（ラバーバンド）がページ全体に伝わらないようにする。 */
+html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
 body {
   margin: 0;
   background: var(--bg);
@@ -64,7 +66,8 @@ a { color: var(--accent-ink); }
 svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 mark { background: color-mix(in srgb, var(--accent) 32%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
 
-#app { display: flex; height: 100dvh; max-width: 1500px; margin: auto; background: var(--surface); }
+#app { position: fixed; top: 0; left: 0; right: 0; display: flex; height: 100dvh; max-width: 1500px; margin: 0 auto; background: var(--surface); }
+#room-list, .conversation, .gallery, .view-scroll, #modal { overscroll-behavior: contain; }
 
 /* ---- サイドバー ---- */
 #sidebar { width: 320px; flex-shrink: 0; display: flex; flex-direction: column; background: var(--surface); border-right: 1px solid var(--line); }
@@ -234,7 +237,7 @@ dialog::backdrop { background: #0b0b10b8; }
 .lightbox-bar a:hover, .lightbox-bar button:hover { background: #ffffff38; }
 #lightbox-close { width: 36px; padding: 0; }
 #lightbox-close svg, .lightbox-nav svg { width: 22px; height: 22px; }
-#lightbox-stage { position: absolute; inset: 0; display: grid; place-items: center; padding: 56px 8px 16px; touch-action: pan-y pinch-zoom; }
+#lightbox-stage { position: absolute; inset: 0; display: grid; place-items: center; padding: 56px 8px 16px; touch-action: pinch-zoom; }
 #lightbox-stage img, #lightbox-stage video { max-width: 100%; max-height: calc(100dvh - 72px); object-fit: contain; border-radius: 4px; }
 .lightbox-nav { position: absolute; top: 50%; z-index: 3; display: grid; place-items: center; width: 44px; height: 44px; margin-top: -22px; border-radius: 50%; background: #ffffff1f; color: #fff; }
 .lightbox-nav:hover { background: #ffffff38; }

@@ -25,8 +25,36 @@
   --radius: 12px;
 }
 
+/* 深色配色：未手动选择浅色时跟随系统，或由侧栏的外观按钮固定为深色。两处数值需保持一致。 */
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #131715;
+  --surface: #1b211e;
+  --surface-2: #222a26;
+  --ink: #e7ece9;
+  --ink-2: #bcc7c1;
+  --ink-3: #93a099;
+  --line: #2b342f;
+  --line-strong: #3d4842;
+  --accent: #6cc7a1;
+  --accent-fill: #267a5b;
+  --accent-fill-hover: #2d8b68;
+  --accent-soft: #1e2f28;
+  --ok: #6cc7a1;
+  --ok-soft: #1e2f28;
+  --warn: #e4b95f;
+  --warn-soft: #2d2616;
+  --warn-line: #4b3e1d;
+  --bad: #f1938a;
+  --bad-fill: #a8322a;
+  --bad-fill-hover: #bb3a31;
+  --bad-soft: #31201e;
+  --bad-line: #57302c;
+  --shadow: 0 1px 2px #0006, 0 10px 30px #0008;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme=light]) {
     --bg: #131715;
     --surface: #1b211e;
     --surface-2: #222a26;
@@ -157,8 +185,14 @@ nav button:hover { background: var(--surface-2); }
 nav button[aria-current=page] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 nav svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
+.appearance { margin-top: auto; display: flex; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.appearance button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 0 6px; border-radius: 7px; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.appearance button:hover { color: var(--ink); }
+.appearance button[aria-pressed=true] { background: var(--surface); color: var(--ink); font-weight: 650; box-shadow: 0 0 0 1px var(--line-strong); }
+.appearance svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
 .session {
-  margin-top: auto;
+  margin-top: 10px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -336,7 +370,12 @@ dialog::backdrop { background: #0f171380; }
 @media (max-width: 680px) {
   .shell { display: block; }
   aside { position: static; width: 100%; padding: 12px 16px; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; border-right: 0; border-bottom: 1px solid var(--line); }
-  .session { order: 1; width: auto; max-width: 55%; margin: 0 0 0 auto; padding: 6px 10px; }
+  .brand { padding: 0; }
+  .brand b { display: none; }
+  .session { order: 1; width: auto; max-width: 52%; margin: 0 0 0 auto; padding: 6px 10px; }
+  .appearance { order: 1; margin: 0; }
+  .appearance button { flex: none; width: 32px; padding: 0; }
+  .appearance span { display: none; }
   nav { order: 2; flex: 1 0 100%; flex-direction: row; margin-top: 0; }
   nav button { flex: 1; justify-content: center; gap: 6px; padding: 8px 4px; font-size: 13px; }
   nav svg { width: 18px; height: 18px; }

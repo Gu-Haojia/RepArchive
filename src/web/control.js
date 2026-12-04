@@ -67,6 +67,19 @@
     busy = false; updateControls();
   }
 
+  // ---- 外观：自动跟随系统，或固定为浅色 / 深色；选择保存在浏览器里 ----
+  const THEME_KEY = 'reparchive-console-theme';
+  function applyTheme(choice) {
+    if (choice === 'light' || choice === 'dark') document.documentElement.dataset.theme = choice; else { choice = ''; delete document.documentElement.dataset.theme; }
+    $$('[data-theme-choice]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.themeChoice === choice)));
+  }
+  $$('[data-theme-choice]').forEach(b => b.onclick = () => {
+    const choice = b.dataset.themeChoice;
+    try { if (choice) localStorage.setItem(THEME_KEY, choice); else localStorage.removeItem(THEME_KEY); } catch { /* 无法保存时仅本次生效 */ }
+    applyTheme(choice);
+  });
+  applyTheme(document.documentElement.dataset.theme || '');
+
   // ---- 导航 ----
   function selectTab(name, remember = true) {
     if (serverClosed) return;
