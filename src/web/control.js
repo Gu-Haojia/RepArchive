@@ -323,7 +323,7 @@
   const folderModes = {
     output: {title: '选择保存位置', select: '使用此位置', field: '#output'},
     default: {title: '选择默认保存位置', select: '使用此位置', field: '#default-output'},
-    import: {title: '添加已有备份', select: '添加此文件夹', plain: true, hint: '进入备份文件夹本身（里面有 index.html 和 _data 文件夹），再点击“添加此文件夹”。'},
+    import: {title: '添加已有备份', select: '添加此文件夹', plain: true},
     pack: {title: '导出备份包', select: '保存到此文件夹', plain: true, hint: '会在这个文件夹里生成一个 .zip 备份包，包含这个备份的全部数据和媒体（不含登录会话和已生成的页面）。在另一台电脑的控制台里用“导入备份包”即可还原。'},
     package: {title: '导入备份包', select: '导入此备份包', plain: true, files: true, hint: '找到备份包（.zip 文件）并点选它。内容会解压到默认保存位置旁边的新文件夹里，并自动生成页面。'},
   };
@@ -332,9 +332,19 @@
     const files = !!folderModes[chooseMode].files;
     const v = await request('/api/folders?path=' + encodeURIComponent(path) + (fallback ? '&fallback=1' : '') + (files ? '&files=zip' : ''));
     current = v.path; parent = v.parent; $('#folder-path').value = v.path; $('#folder-up').disabled = v.parent === v.path;
-    chosenFile = ''; $('#folder-select').disabled = files;
+    // 添加已有备份：只有当前文件夹本身是备份时才能添加。
+    chosenFile = ''; $('#folder-select').disabled = files || chooseMode === 'import' && !v.backup;
+    if (chooseMode === 'import') $('#folder-hint').textContent = v.backup ? '这个文件夹是一个备份，可以添加。' : '进入带有“备份”标记的文件夹，再点击“添加此文件夹”。';
+    $('#folder-places').replaceChildren(...(v.places || []).map(place => {
+      const b = node('button', '', place.name); b.type = 'button'; b.title = place.path; b.setAttribute('aria-current', String(place.path === v.path));
+      b.onclick = () => action(() => folders(place.path)); return b;
+    }));
     const list = $('#folder-list'); list.replaceChildren(); list.scrollTop = 0;
-    for (const name of v.directories) { const b = node('button', '', name); b.type = 'button'; b.onclick = () => action(() => folders(trim(current) + '/' + name)); list.append(b); }
+    for (const name of v.directories) {
+      const b = node('button', '', name); b.type = 'button'; b.onclick = () => action(() => folders(trim(current) + '/' + name));
+      if (v.backups?.includes(name)) b.append(node('span', 'chip ok', '备份'));
+      list.append(b);
+    }
     for (const name of v.files || []) {
       const b = node('button', 'file', name); b.type = 'button'; b.setAttribute('aria-pressed', 'false');
       b.onclick = () => { chosenFile = name; list.querySelectorAll('.file').forEach(x => x.setAttribute('aria-pressed', String(x === b))); $('#folder-select').disabled = false; };

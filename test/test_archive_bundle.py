@@ -220,6 +220,20 @@ class ControllerBundleTest(unittest.TestCase):
         self.assertIn(str(restored), [lib['path'] for lib in self.controller.settings['libraries']])
         self.assertTrue(site.verify(restored)['ok'])
 
+    def test_folder_listing_marks_backups_and_offers_common_places(self):
+        (self.base / 'Zeta').mkdir(); (self.base / 'alpha').mkdir(); (self.base / '.hidden').mkdir()
+        listing = json.loads(self.request('/api/folders?path=' + quote(str(self.base)))[1])
+        self.assertEqual(listing['directories'], ['account-a', 'account-b', 'alpha', 'private', 'Zeta'])  # 不区分大小写排序，隐藏文件夹不列出
+        self.assertEqual(listing['backups'], ['account-a', 'account-b'])
+        self.assertFalse(listing['backup'])
+        inside = json.loads(self.request('/api/folders?path=' + quote(str(self.a)))[1])
+        self.assertEqual((inside['backup'], inside['backups']), (True, []))  # 备份内部的数据文件夹不再标记
+        places = {place['name']: place['path'] for place in listing['places']}
+        self.assertEqual(places['默认保存位置'], str(self.base))
+        self.assertEqual(places['主目录'], str(Path.home().resolve()))
+        self.assertEqual(len(set(places.values())), len(listing['places']))
+        self.assertTrue(all(Path(p).is_dir() for p in places.values()))
+
     def test_saved_accounts_switch_and_export_uses_the_backup_owner(self):
         controller = self.controller
         controller.store_token('token-of-a', SimpleNamespace(user_id='account', display_name='A'))

@@ -9,7 +9,9 @@ import re
 import secrets
 import shutil
 import signal
+import string
 import subprocess
+import sys
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +39,33 @@ def readable_size(value):
         if value >= scale:
             return f'{value / scale:.1f} {unit}'
     return f'{value} B'
+
+
+def places(output):
+    """选择窗口里的常用位置：个人文件夹、默认保存位置所在的文件夹，以及外接磁盘。"""
+    home = Path.home()
+    items = [('主目录', home), ('桌面', home / 'Desktop'), ('文稿', home / 'Documents'), ('下载', home / 'Downloads'),
+             ('默认保存位置', Path(output).expanduser().parent)]
+    if os.name == 'nt':
+        items += [(letter + ':', Path(letter + ':\\')) for letter in string.ascii_uppercase]
+    else:
+        mounts = [Path('/Volumes')] if sys.platform == 'darwin' else [Path('/media') / home.name, Path('/run/media') / home.name, Path('/mnt')]
+        for mount in mounts:
+            try:
+                # 系统自己挂载的卷不是存放备份的地方。
+                items += [(p.name, p) for p in sorted(mount.iterdir()) if not p.name.startswith('.') and not p.is_symlink()
+                          and p.name not in ('Recovery', 'Preboot', 'VM', 'Update', 'Hardware', 'xarts', 'iSCPreboot')]
+            except OSError:
+                pass
+    result, seen = [], set()
+    for name, path in items:
+        try:
+            if path.is_dir() and path.resolve() not in seen:
+                seen.add(path.resolve())
+                result.append({'name': name, 'path': str(path.resolve())})
+        except OSError:
+            pass
+    return result
 
 
 class Controller:
@@ -503,10 +532,12 @@ def make_server(port=8769, controller=None, bind='127.0.0.1'):
                             folder = folder.parent
                     if not folder.is_dir():
                         raise ValueError('文件夹不存在。')
-                    dirs = sorted(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith('.') and not p.is_symlink())
-                    listing = {'path': str(folder), 'parent': str(folder.parent), 'directories': dirs}
+                    dirs = sorted((p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith('.') and not p.is_symlink()), key=str.casefold)
+                    listing = {'path': str(folder), 'parent': str(folder.parent), 'directories': dirs,
+                               'backup': controller.has_backup(folder), 'backups': [] if controller.has_backup(folder) else [name for name in dirs if controller.has_backup(folder / name)],
+                               'places': places(controller.settings['output'])}
                     if query.get('files') == ['zip']:
-                        listing['files'] = sorted(p.name for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.zip' and not p.name.startswith('.'))
+                        listing['files'] = sorted((p.name for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.zip' and not p.name.startswith('.')), key=str.casefold)
                     return self.send(200, listing)
                 if path in ('/', '/control.js', '/control.css', '/logo.svg'):
                     target = ROOT / 'src/web' / ('index.html' if path == '/' else path[1:])
