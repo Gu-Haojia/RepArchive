@@ -42,7 +42,7 @@
     <button type="button" id="cancel" class="button">停止任务</button>
   </div>
   <div id="progress" class="bar" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100"><i></i></div>
-  <div class="task-meta"><span id="job-count"></span><span id="job-path"></span><time id="job-time"></time></div>
+  <div class="task-meta"><span id="job-count"></span><span id="job-account"></span><span id="job-path"></span><time id="job-time"></time></div>
 </article>
 
 <section id="tab-export" class="tab">
@@ -77,7 +77,11 @@
 <section id="tab-library" class="tab">
   <div class="section-head">
     <p class="muted">打开备份页面，更新资源，或者校验已下载的文件。</p>
-    <button type="button" id="import" class="button">添加已有备份</button>
+    <div class="actions">
+      <a id="unified-open" class="button primary" href="/unified/" target="_blank" rel="noopener" title="在一个页面里浏览所有备份的内容，重复的只显示一份" hidden>打开聚合页面 ↗</a>
+      <button type="button" id="import-package" data-lock class="button" title="还原从另一台电脑导出的备份包">导入备份包</button>
+      <button type="button" id="import" class="button" title="登记磁盘上已有的备份文件夹">添加已有备份</button>
+    </div>
   </div>
   <div id="libraries" class="library-grid"></div>
 </section>
@@ -93,6 +97,12 @@
           <button type="button" data-auth="check" class="button">验证会话</button>
           <button type="button" id="logout" data-lock class="button danger-outline">退出登录</button>
         </div>
+      </div>
+
+      <div id="accounts" class="accounts" hidden>
+        <h3>本机保存的其他账号</h3>
+        <div id="account-list"></div>
+        <p class="hint">登录另一个账号后，之前的账号仍保存在本机，可以随时切换。更新某个备份时，会自动使用它所属账号的会话。</p>
       </div>
 
       <details id="login-box" class="fold">
@@ -158,6 +168,11 @@
         </div>
         <button class="button" type="submit">保存设置</button>
       </form>
+      <hr>
+      <h3>聚合页面</h3>
+      <p class="muted">聚合页面的缓存，清除后下次打开时会自动重新生成。</p>
+      <p id="unified-data" class="library-note"></p>
+      <button type="button" id="unified-clear" class="button" disabled>清除聚合页面缓存</button>
       <hr>
       <h3>本地服务</h3>
       <p class="muted">关闭后控制台停止运行，登录会话和导出文件都会保留。</p>

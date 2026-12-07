@@ -153,7 +153,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .actions.end { justify-content: flex-end; margin-top: 20px; }
 .path-row { display: flex; gap: 8px; }
 .path-row input { min-width: 0; flex: 1; }
-form > .button, .panel > .muted + .button { margin-top: 16px; }
+form > .button, .panel > .muted + .button, .panel > .library-note + .button { margin-top: 16px; }
 
 /* 布局 */
 .shell { display: flex; min-height: 100vh; }
@@ -220,6 +220,7 @@ header p { margin-top: 4px; color: var(--ink-3); }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
 .panel + .panel { margin-top: 20px; }
 .panel > h2 + .muted { margin-top: 4px; }
+.panel hr + h3 { margin-top: 0; }
 .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: start; }
 .two-col .panel + .panel { margin-top: 0; }
@@ -300,12 +301,19 @@ header p { margin-top: 4px; color: var(--ink-3); }
 .statistics small { color: var(--ink-3); font-size: 12px; }
 .library-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
 .library-foot .text-button.danger { margin-left: auto; }
+.library-note { margin-top: 6px; color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
+.section-head .actions { flex: none; }
 
 /* 账号 */
 .identity { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
 .avatar { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .identity-copy { flex: 1; min-width: 140px; }
 .identity-copy b { display: block; font-weight: 650; }
+.accounts { margin-top: 20px; padding-top: 4px; border-top: 1px solid var(--line); }
+.account-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 8px 0; }
+.account-row .avatar { width: 32px; height: 32px; font-size: 13px; }
+.account-row b { flex: 1; min-width: 120px; font-weight: 600; overflow-wrap: anywhere; }
+.account-row .button { min-height: 32px; }
 .fold { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
 .fold > summary { color: var(--ink-2); font-size: 13px; font-weight: 600; cursor: pointer; }
 .fold > summary:hover { color: var(--accent); }
@@ -352,6 +360,9 @@ dialog::backdrop { background: #0f171380; }
 #folder-list button { display: block; width: 100%; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: 13px; text-align: left; }
 #folder-list button:hover { background: var(--accent-soft); color: var(--accent); }
 #folder-list .empty { padding: 20px 14px; }
+#folder-list button.file { color: var(--ink); font-weight: 550; }
+#folder-list button.file::before { content: "▤"; margin-right: 8px; color: var(--accent); }
+#folder-list button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
 
 @keyframes slide { from { margin-left: -35%; } to { margin-left: 100%; } }
 @keyframes pulse { 50% { opacity: .35; } }

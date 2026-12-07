@@ -1,11 +1,13 @@
 """Project controller. Generated archives are served only as independent previews."""
 import argparse
+import html
 import json
 import mimetypes
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import threading
@@ -19,6 +21,7 @@ from phone_login import PhoneLogin
 from sns_login import SNSLogin
 from callback_bridge import CallbackBridge
 import archive_site as site
+import archive_bundle as bundle
 
 try:
     import ssl as _ssl  # noqa: F401  缺少时所有 HTTPS 请求都会失败，界面需要提前说明。
@@ -29,12 +32,20 @@ except ImportError:
 SESSION_INVALID = '登录会话已失效，请重新登录'
 
 
+def readable_size(value):
+    for unit, scale in (('GB', 2 ** 30), ('MB', 2 ** 20), ('KB', 2 ** 10)):
+        if value >= scale:
+            return f'{value / scale:.1f} {unit}'
+    return f'{value} B'
+
+
 class Controller:
     def __init__(self, default_output=None, state_dir=None, phone=None, sns=None):
         self.state_dir = Path(state_dir or os.environ.get('REPLIVE_STATE_DIR', ROOT / '.private')).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.state_dir, 0o700)
         self.lock = threading.RLock()
+        self.unified_lock = threading.Lock()
         self.phone = phone or PhoneLogin()
         self.sns = sns or SNSLogin()
         self.bridge = CallbackBridge(self.state_dir)
@@ -57,6 +68,7 @@ class Controller:
         self.settings.setdefault('libraries', [])
         self.restore_locations()
         self.account = site.read_json(self.state_dir / 'session.json', None)
+        self.remember_session()
         self.auth_detail = '已保存登录会话' if self.token_path.exists() else '尚未登录'
         if self.session_invalid:
             self.auth_detail = SESSION_INVALID
@@ -78,10 +90,63 @@ class Controller:
     def session_invalid(self):
         return self.token_path.exists() and self.invalid_path.exists()
 
-    def mark_session_invalid(self):
+    def mark_session_invalid(self, user_id=None):
         """服务端拒绝了保存的会话。记录下来，重启后界面仍能提示重新登录。"""
-        self.invalid_path.touch(mode=0o600)
-        self.auth_detail = SESSION_INVALID
+        active = (self.account or {}).get('user_id')
+        saved = self.session_dir(user_id or active) if user_id or active else None
+        if saved is not None and saved.is_dir():
+            (saved / 'session-invalid').touch(mode=0o600)
+        if not user_id or user_id == active:
+            self.invalid_path.touch(mode=0o600)
+            self.auth_detail = SESSION_INVALID
+
+    # 当前账号仍保存在 refresh_token.txt / session.json；sessions/ 里为每个登录过的
+    # 账号各留一份，切换账号或更新其他账号的备份时不必重新登录。
+    def session_dir(self, user_id):
+        return self.state_dir / 'sessions' / (re.sub(r'[^A-Za-z0-9_-]', '_', str(user_id)) or '_')
+
+    @staticmethod
+    def write_secret(path, data):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+        os.chmod(path, 0o600)
+
+    def remember_session(self):
+        user_id = (self.account or {}).get('user_id')
+        if not user_id or not self.token_path.is_file():
+            return
+        folder = self.session_dir(user_id)
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.write_secret(folder / 'refresh_token.txt', self.token_path.read_bytes())
+        json_write(folder / 'session.json', self.account)
+        if self.invalid_path.exists():
+            (folder / 'session-invalid').touch(mode=0o600)
+        else:
+            (folder / 'session-invalid').unlink(missing_ok=True)
+
+    def saved_accounts(self):
+        active = (self.account or {}).get('user_id') if self.token_path.exists() else None
+        result, folder = [], self.state_dir / 'sessions'
+        for item in sorted(folder.iterdir()) if folder.is_dir() else []:
+            account = site.read_json(item / 'session.json', None) if (item / 'refresh_token.txt').is_file() else None
+            if account and account.get('user_id'):
+                result.append({'user_id': account['user_id'], 'display_name': account.get('display_name', ''),
+                               'active': account['user_id'] == active, 'invalid': (item / 'session-invalid').exists()})
+        return result
+
+    def export_session(self, root):
+        """更新某个备份时使用它所属账号的会话，不要求先切换账号。返回 (会话文件, 账号 ID)。"""
+        owner = next((value for value in (site.read_json(data / 'account_identity.json', None) for data in (root / '_data', root)) if value), None) or {}
+        active = (self.account or {}).get('user_id') if self.token_path.is_file() else None
+        user_id = owner.get('user_id')
+        if user_id and user_id != active:
+            saved = self.session_dir(user_id) / 'refresh_token.txt'
+            if saved.is_file():
+                return saved, user_id
+            if active:
+                raise ValueError(f'这个备份属于账号“{owner.get("display_name") or user_id}”，请先登录该账号再更新。')
+        return self.token_path, active
 
     def persist_settings(self):
         json_write(self.state_dir / 'settings.json', self.settings)
@@ -131,6 +196,35 @@ class Controller:
             self.persist_settings()
         return ident
 
+    # ---- 聚合页面：把各备份已生成的页面数据合成一份缓存，放在状态目录里 ----
+    @property
+    def unified_dir(self):
+        return self.state_dir / 'unified'
+
+    def library_roots(self):
+        with self.lock:
+            return [Path(lib['path']).resolve() for lib in self.settings['libraries']]
+
+    def unified_status(self):
+        record = bundle.unified_record(self.unified_dir)
+        size = sum((self.unified_dir / rel).stat().st_size for rel in record['files'] if (self.unified_dir / rel).is_file()) if record else 0
+        return {'available': len(bundle.unified_sources(self.library_roots())) >= 2, 'cached': bool(record), 'bytes': size,
+                'summary': record.get('summary', {}) if record else {}}
+
+    def ensure_unified(self):
+        """打开聚合页面前调用：缓存不存在，或者备份有增减、重新生成过页面时，重新合成。"""
+        with self.unified_lock:
+            roots = self.library_roots()
+            record = bundle.unified_record(self.unified_dir)
+            if not record or record.get('sources') != bundle.unified_sources(roots):
+                self.unified_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                bundle.unify(self.unified_dir, roots)
+
+    def clear_unified(self):
+        # 只删除状态目录里的聚合页面缓存，备份本身不受影响。
+        with self.unified_lock:
+            shutil.rmtree(self.unified_dir, ignore_errors=True)
+
     def library(self, ident):
         for lib in self.settings['libraries']:
             if lib['id'] == ident:
@@ -155,12 +249,14 @@ class Controller:
                 root = Path(lib['path'])
                 manifest = site.read_json(root / site.MARKER, {})
                 report = site.read_json(root / '_data/report.json', site.read_json(root / 'report.json', {}))
+                owner = next((value for value in (site.read_json(data / 'account_identity.json', None) for data in (root / '_data', root)) if value), None) or {}
                 libs.append({**lib, 'name': root.name, 'generated': bool(manifest), 'summary': manifest.get('summary', {}),
+                             'account': {'user_id': owner.get('user_id', ''), 'display_name': owner.get('display_name', '')} if owner else None,
                              'report': {'accessible_complete': report.get('accessible_content_complete', False), 'limitations': report.get('limitations', [])},
                              'verified': site.read_json(root / '校验报告.json', None)})
             return {'application': 'reparchive-controller', 'csrf': self.csrf, 'settings': self.settings, 'libraries': libs,
-                    'environment': {'https': HTTPS_READY},
-                    'session': {'saved': self.token_path.exists(), 'invalid': self.session_invalid, 'account': self.account, 'detail': self.auth_detail, 'busy': self.auth_busy, 'sns': sns_status, 'bridge': self.bridge.status()},
+                    'environment': {'https': HTTPS_READY}, 'unified': self.unified_status(),
+                    'session': {'saved': self.token_path.exists(), 'invalid': self.session_invalid, 'account': self.account, 'accounts': self.saved_accounts(), 'detail': self.auth_detail, 'busy': self.auth_busy, 'sns': sns_status, 'bridge': self.bridge.status()},
                     'job': self.job, 'busy': self.active(), 'history': self.history[-15:]}
 
     def store_token(self, token, user):
@@ -171,6 +267,7 @@ class Controller:
         self.invalid_path.unlink(missing_ok=True)
         self.account = {'user_id': user.user_id, 'display_name': user.display_name}
         json_write(self.state_dir / 'session.json', self.account)
+        self.remember_session()
         self.auth_detail = '已登录'
 
     def auth(self, kind, values, port=None):
@@ -223,17 +320,38 @@ class Controller:
             elif kind == 'preflight':
                 self.phone.preflight()
                 self.auth_detail = '官方手机号登录接口可用（未发送短信）'
+            elif kind == 'switch':
+                self.sns.cancel()
+                folder = self.session_dir(values.get('user_id', ''))
+                account = site.read_json(folder / 'session.json', None) if (folder / 'refresh_token.txt').is_file() else None
+                if not account or account.get('user_id') != values.get('user_id'):
+                    raise ValueError('本机没有保存这个账号的会话。')
+                self.write_secret(self.token_path, (folder / 'refresh_token.txt').read_bytes())
+                self.account = account
+                json_write(self.state_dir / 'session.json', account)
+                if (folder / 'session-invalid').exists():
+                    self.invalid_path.touch(mode=0o600)
+                    self.auth_detail = SESSION_INVALID
+                else:
+                    self.invalid_path.unlink(missing_ok=True)
+                    self.auth_detail = '已切换账号'
             elif kind == 'forget':
                 self.sns.cancel()
-                self.token_path.unlink(missing_ok=True)
-                self.invalid_path.unlink(missing_ok=True)
-                (self.state_dir / 'session.json').unlink(missing_ok=True)
-                self.account = None
-                self.auth_detail = '已清除本机保存的会话'
+                active = (self.account or {}).get('user_id')
+                target = values.get('user_id') or active
+                if target:
+                    # 只删除这个账号在本机保存的会话文件。
+                    shutil.rmtree(self.session_dir(target), ignore_errors=True)
+                if target == active or not values.get('user_id'):
+                    self.token_path.unlink(missing_ok=True)
+                    self.invalid_path.unlink(missing_ok=True)
+                    (self.state_dir / 'session.json').unlink(missing_ok=True)
+                    self.account = None
+                    self.auth_detail = '已清除本机保存的会话'
             else:
                 raise ValueError('未知登录操作。')
         finally:
-            if kind in ('send', 'login', 'token', 'check', 'forget') or self.sns.status()['state'] in ('complete', 'failed', 'expired', 'cancelled'):
+            if kind in ('send', 'login', 'token', 'check', 'switch', 'forget') or self.sns.status()['state'] in ('complete', 'failed', 'expired', 'cancelled'):
                 self.bridge.clear()
             with self.lock:
                 self.auth_busy = False
@@ -253,29 +371,56 @@ class Controller:
                 self.job = None
                 (self.state_dir / 'current-job.json').unlink(missing_ok=True)
 
-    def start(self, kind, output=None, library=None):
+    def free_location(self, name):
+        """默认保存位置旁边一个尚未使用的文件夹，用于导入备份包。"""
+        parent = Path(self.settings['output']).expanduser().resolve().parent
+        name = site.clean_name(name)
+        for index in range(1, 1000):
+            candidate = parent / (name if index == 1 else f'{name}-{index}')
+            if not candidate.exists() or candidate.is_dir() and not any(candidate.iterdir()):
+                return candidate
+        raise ValueError('请手动选择保存位置。')
+
+    def start(self, kind, output=None, library=None, options=None):
+        options = options or {}
         with self.lock:
             if self.active() or self.auth_busy:
                 raise ValueError('已有任务在运行。')
-            if kind not in ('export', 'generate', 'verify'):
+            if kind not in ('export', 'generate', 'verify', 'pack', 'unpack'):
                 raise ValueError('未知任务。')
-            root = site.output_path(self.library(library)['path'] if library else output or self.settings['output'])
-            if kind == 'export' and not self.token_path.is_file():
-                raise ValueError('请先登录或导入会话。')
-            # Migration happens inside the worker's exclusive archive lock.
-            if kind != 'export' and not (root / '_data/archive.sqlite3').is_file() and not (root / 'archive.sqlite3').is_file():
-                raise ValueError('目录中没有备份数据库。')
-            ident = self.register(root)
+            extra, shown = {}, None
+            if kind == 'unpack':
+                extra['package'] = Path(str(options.get('package') or '')).expanduser().resolve()
+                if not extra['package'].is_file():
+                    raise ValueError('请选择备份包文件。')
+                root, ident = site.output_path(output or self.free_location(extra['package'].name.split('.')[0] or 'reparchive-backup')), None
+            else:
+                root = site.output_path(self.library(library)['path'] if library else output or self.settings['output'])
+                if kind == 'export':
+                    extra['token'], extra['account'] = self.export_session(root)
+                    if not extra['token'].is_file():
+                        raise ValueError('请先登录或导入会话。')
+                # Migration happens inside the worker's exclusive archive lock.
+                if kind != 'export' and not (root / '_data/archive.sqlite3').is_file() and not (root / 'archive.sqlite3').is_file():
+                    raise ValueError('目录中没有备份数据库。')
+                if kind == 'pack':
+                    extra['destination'] = shown = Path(str(output or '')).expanduser().resolve()
+                    if not output or not shown.is_dir():
+                        raise ValueError('请选择保存备份包的文件夹。')
+                    ident = library
+                else:
+                    ident = self.register(root)
             self.cancel = threading.Event()
-            self.job = {'id': secrets.token_hex(8), 'kind': kind, 'library': ident, 'output': str(root), 'state': 'starting', 'detail': '任务准备中', 'started': datetime.now(JST).isoformat()}
-            self.worker = threading.Thread(target=self.run_job, args=(kind, root), daemon=True)
+            self.job = {'id': secrets.token_hex(8), 'kind': kind, 'library': ident, 'output': str(shown or root), 'state': 'starting', 'detail': '任务准备中', 'started': datetime.now(JST).isoformat()}
+            self.worker = threading.Thread(target=self.run_job, args=(kind, root, extra), daemon=True)
             self.worker.start()
             return self.job['id']
 
-    def run_job(self, kind, root):
+    def run_job(self, kind, root, extra=None):
+        extra = extra or {}
         try:
             if kind == 'export':
-                token = token_from_bytes(self.token_path.read_bytes())
+                token = token_from_bytes(extra.get('token', self.token_path).read_bytes())
                 self.progress(state='authenticating', detail='正在验证会话并读取订阅')
                 site.export(token, root, self.progress, self.cancel)
                 report = site.read_json(root / '_data/report.json', {})
@@ -284,14 +429,27 @@ class Controller:
                 result = site.generate(root, self.progress, self.cancel)
                 missing = result['summary']['missing']
                 self.progress(state='partial' if missing else 'complete', detail=f'页面已生成，{missing} 项附件缺失' if missing else '人物目录与独立页面已重新生成')
-            else:
+            elif kind == 'verify':
                 result = site.verify(root, self.progress, self.cancel)
                 self.progress(state='complete' if result['ok'] else 'partial', detail=f'校验完成：{result["media_files"]} 个媒体，{len(result["errors"])} 项异常')
+            elif kind == 'pack':
+                result = bundle.pack(root, extra['destination'], self.progress, self.cancel)
+                self.progress(state='complete', detail=f'备份包已保存：{Path(result["file"]).name}（{readable_size(result["bytes"])}）')
+            else:
+                try:
+                    result = bundle.unpack(extra['package'], root, self.progress, self.cancel)
+                finally:
+                    # 数据已解压完成时，即使页面生成被中断也登记到备份库。
+                    if self.has_backup(root):
+                        with self.lock:
+                            self.job['library'] = self.register(root)
+                missing = result['summary']['missing']
+                self.progress(state='partial' if missing else 'complete', detail=f'备份包已导入，{missing} 项附件缺失' if missing else '备份包已导入并生成页面，建议再执行一次“校验资源”')
         except Cancelled:
             self.progress(state='cancelled', detail='任务已停止，可更新资源')
         except Exception as exc:
             if kind == 'export' and isinstance(exc, HTTPError) and exc.code == 401:
-                self.mark_session_invalid()
+                self.mark_session_invalid(extra.get('account'))
             self.progress(state='failed', detail=safe_error(exc))
         finally:
             with self.lock:
@@ -346,7 +504,10 @@ def make_server(port=8769, controller=None, bind='127.0.0.1'):
                     if not folder.is_dir():
                         raise ValueError('文件夹不存在。')
                     dirs = sorted(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith('.') and not p.is_symlink())
-                    return self.send(200, {'path': str(folder), 'parent': str(folder.parent), 'directories': dirs})
+                    listing = {'path': str(folder), 'parent': str(folder.parent), 'directories': dirs}
+                    if query.get('files') == ['zip']:
+                        listing['files'] = sorted(p.name for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.zip' and not p.name.startswith('.'))
+                    return self.send(200, listing)
                 if path in ('/', '/control.js', '/control.css', '/logo.svg'):
                     target = ROOT / 'src/web' / ('index.html' if path == '/' else path[1:])
                     return self.send(200, target.read_bytes(), mimetypes.guess_type(target.name)[0] + '; charset=utf-8')
@@ -361,6 +522,32 @@ def make_server(port=8769, controller=None, bind='127.0.0.1'):
                     if root not in target.parents or not target.is_file():
                         return self.send(404, {'error': 'File not found'})
                     return self.file(target)
+                if path.startswith('/unified/'):
+                    rel = path[len('/unified/'):] or 'index.html'
+                    viewer = {'index.html': 'index.html', '页面资源/viewer.js': 'viewer.js', '页面资源/viewer.css': 'viewer.css', '页面资源/logo.svg': 'logo.svg'}
+                    if rel == 'index.html':
+                        try:
+                            controller.ensure_unified()
+                        except ValueError as exc:
+                            page = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>RepArchive</title><p style="font:16px/1.7 system-ui;margin:48px auto;max-width:520px;padding:0 20px">' + html.escape(str(exc)) + '</p>'
+                            return self.send(409, page.encode(), 'text/html; charset=utf-8')
+                    if rel in viewer:
+                        return self.file(ROOT / 'src/viewer' / viewer[rel])
+                    if rel in (bundle.unified_record(controller.unified_dir) or {}).get('files', []):
+                        return self.file(controller.unified_dir / rel)
+                    return self.send(404, {'error': 'Not found'})
+                if path.startswith('/fs/'):
+                    # 聚合页面按磁盘位置引用各备份里的媒体：
+                    # 只限备份库里的备份，并且只限各自清单里的生成文件。
+                    target = Path(os.path.normpath(path[4:] if os.name == 'nt' else path[3:]))
+                    for root in controller.library_roots():
+                        if root in target.parents:
+                            rel = target.relative_to(root).as_posix()
+                            actual = target.resolve()
+                            if rel in site.read_json(root / site.MARKER, {}).get('files', []) and root in actual.parents and actual.is_file():
+                                return self.file(actual)
+                            break
+                    return self.send(404, {'error': 'Not a generated file'})
                 self.send(404, {'error': 'Not found'})
             except (ValueError, OSError, KeyError) as exc:
                 self.send(400, {'error': safe_error(exc)})
@@ -425,12 +612,14 @@ def make_server(port=8769, controller=None, bind='127.0.0.1'):
                 elif self.path == '/api/libraries/remove':
                     controller.remove_library(values['library'])
                 elif self.path == '/api/jobs':
-                    controller.start(values.get('kind'), values.get('output'), values.get('library'))
+                    controller.start(values.get('kind'), values.get('output'), values.get('library'), values)
                     with controller.lock:
                         return self.send(200, {'ok': True, 'job': dict(controller.job)})
                 elif self.path == '/api/jobs/cancel':
                     controller.cancel.set()
                     if controller.active(): controller.progress(detail='正在停止，等待当前网络请求退出…')
+                elif self.path == '/api/unified/clear':
+                    controller.clear_unified()
                 elif self.path == '/api/jobs/history/clear':
                     controller.clear_history()
                 elif self.path == '/api/shutdown':

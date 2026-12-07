@@ -5,8 +5,8 @@
   const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
   const fmt = value => typeof value === 'number' ? value.toLocaleString('zh-CN') : '—';
 
-  const kinds = {export: '更新资源', generate: '生成页面', verify: '资源校验'};
-  const states = {starting: '准备中', authenticating: '验证会话', exporting: '读取内容', downloading: '保存媒体', rendering: '生成页面', verifying: '校验媒体', complete: '完成', partial: '含未完成项', failed: '失败', cancelled: '已停止'};
+  const kinds = {export: '更新资源', generate: '生成页面', verify: '资源校验', pack: '导出备份包', unpack: '导入备份包'};
+  const states = {starting: '准备中', authenticating: '验证会话', exporting: '读取内容', downloading: '保存媒体', rendering: '生成页面', verifying: '校验媒体', packing: '写入备份包', unpacking: '解压备份包', complete: '完成', partial: '含未完成项', failed: '失败', cancelled: '已停止'};
   const tones = {complete: 'ok', partial: 'warn', failed: 'bad'};
   const pages = {
     export: ['导出任务', '选择保存位置，导出资源并生成浏览页面。'],
@@ -17,7 +17,7 @@
 
   let state = null, csrf = '', busy = false, initialized = false, serverClosed = false, offline = false, failures = 0;
   let refreshTicket = 0, attempt = '', lastActiveJob = '', tab = 'export', showAllHistory = false, needsLogin = null;
-  let lastHistory = '', lastLibrary = '', lastNotices = '';
+  let lastHistory = '', lastLibrary = '', lastNotices = '', lastAccounts = '';
 
   // ---- 基础：请求、提示、确认 ----
   async function request(path, options) {
@@ -58,6 +58,7 @@
     $('#cancel').disabled = busy || serverClosed;
     $('#shutdown').disabled = busy || serverClosed;
     $('#clear-history').disabled = busy || serverClosed || !state?.history.length;
+    $('#unified-clear').disabled = !!locked || !state?.unified?.cached;
   }
   async function action(fn) {
     if (busy || serverClosed) return;
@@ -151,8 +152,25 @@
     const required = !s.saved || !!s.invalid;
     if (required !== needsLogin) {
       needsLogin = required; $('#login-box').open = required; $('#login-box').classList.toggle('required', required);
-      $('#login-summary').textContent = '重新登录或切换账号';
+      $('#login-summary').textContent = '重新登录，或登录另一个账号';
     }
+    // 本机保存的其他账号：可以切换，或者只移除它的会话。
+    const others = (s.accounts || []).filter(a => !a.active), signature = JSON.stringify(others);
+    if (signature === lastAccounts) return; lastAccounts = signature;
+    $('#accounts').hidden = !others.length;
+    $('#account-list').replaceChildren(...others.map(a => {
+      const label = a.display_name || '未命名账号', row = node('div', 'account-row'), use = node('button', 'button', '切换到此账号'), drop = node('button', 'text-button danger', '移除');
+      use.type = drop.type = 'button'; use.dataset.lock = drop.dataset.lock = '';
+      use.onclick = () => action(async () => { await post('/api/auth/switch', {user_id: a.user_id}); clearSNS(); toast('已切换到 ' + label + '。', true); });
+      drop.onclick = async () => {
+        if (!await confirmAction({title: `移除“${label}”的会话？`, body: '只删除本机保存的这个账号的登录会话，它的备份文件不受影响。以后需要更新它的备份时再重新登录。', label: '移除'})) return;
+        action(async () => { await post('/api/auth/forget', {user_id: a.user_id}); toast('已移除该账号的会话。', true); });
+      };
+      row.append(node('span', 'avatar', Array.from(label)[0]), node('b', '', label));
+      if (a.invalid) row.append(node('span', 'chip warn', '会话已失效'));
+      row.append(use, drop); return row;
+    }));
+    updateControls();
   }
 
   function renderJob() {
@@ -161,12 +179,13 @@
     if (!running) { document.title = baseTitle; return; }
     const j = state.job, done = j.media_done || 0, total = j.media_total || 0, bar = $('#progress');
     // 文件计数只在保存或校验媒体时有意义；其他阶段的工作量未知，显示为进行中。
-    const counting = total > 0 && ['downloading', 'verifying'].includes(j.state);
+    const counting = total > 0 && ['downloading', 'verifying', 'packing', 'unpacking'].includes(j.state);
     const percent = counting ? Math.floor(done / total * 100) : null;
     setText($('#job-kind'), kinds[j.kind] || j.kind);
     setText($('#job-state'), states[j.state] || j.state);
     setText($('#job-detail'), j.detail || '');
     setText($('#job-path'), j.output);
+    setText($('#job-account'), j.account ? '账号 ' + j.account : '');
     setText($('#job-count'), counting ? `${fmt(done)} / ${fmt(total)} 个文件（${percent}%）` : j.state === 'exporting' && j.pages ? `已读取 ${j.pages} 页` : '');
     setText($('#job-time'), '已运行 ' + (duration(j, true) || '—'));
     bar.classList.toggle('indeterminate', percent === null);
@@ -203,6 +222,11 @@
     for (const lib of state.libraries) {
       const card = node('article', 'panel library-card'), head = node('div', 'library-head'), stats = node('div', 'statistics'), actions = node('div', 'actions'), foot = node('div', 'library-foot');
       head.append(node('h3', '', lib.name));
+      const remove = node('button', 'text-button danger', '从备份库移除'); remove.type = 'button'; remove.dataset.lock = '';
+      remove.onclick = async () => {
+        if (!await confirmAction({title: `移除“${lib.name}”？`, body: '只是不再显示在备份库里，磁盘上的文件会原样保留，以后可以用“添加已有备份”加回来。', label: '移除'})) return;
+        action(async () => { await post('/api/libraries/remove', {library: lib.id}); toast('已从备份库移除，文件保留。', true); });
+      };
       if (lib.verified) head.append(node('span', 'chip ' + (lib.verified.ok ? 'ok' : 'warn'), lib.verified.ok ? `校验通过 · ${fmt(lib.verified.media_files)} 个媒体` : '校验发现异常'));
       if (lib.summary.missing) head.append(node('span', 'chip warn', `${fmt(lib.summary.missing)} 项附件缺失`));
       for (const [value, label] of [[fmt(lib.summary.rooms), '聊天'], [fmt(lib.summary.messages), '消息'], [fmt(lib.summary.answers), '回答视频'], [size(lib.summary.mediaBytes), '媒体占用']]) {
@@ -210,22 +234,32 @@
       }
       if (lib.generated) actions.append(link('button primary', '打开页面 ↗', preview(lib.id)));
       actions.append(libraryButton('更新资源', 'export', lib.id, lib.generated ? 'button' : 'button primary'), libraryButton('校验资源', 'verify', lib.id), libraryButton('生成页面', 'generate', lib.id));
+      const pack = node('button', 'button', '导出备份包'); pack.type = 'button'; pack.dataset.lock = ''; pack.title = '打包成一个 zip 文件，可在另一台电脑导入';
+      pack.onclick = () => action(() => openFolder('pack', lib)); actions.append(pack);
       if (lib.generated) for (const [file, label] of [['导出报告.json', '导出报告'], ['缺失资源.json', '缺失资源'], ['备份说明.md', '文件说明']]) foot.append(link('text-button', label, preview(lib.id, file)));
       if (lib.verified && !lib.verified.ok) foot.append(link('text-button', '校验报告', preview(lib.id, '校验报告.json')));
-      const remove = node('button', 'text-button danger', '从备份库移除'); remove.type = 'button'; remove.dataset.lock = '';
-      remove.onclick = async () => {
-        if (!await confirmAction({title: `移除“${lib.name}”？`, body: '只是不再显示在备份库里，磁盘上的文件会原样保留，以后可以用“添加已有备份”加回来。', label: '移除'})) return;
-        action(async () => { await post('/api/libraries/remove', {library: lib.id}); toast('已从备份库移除，文件保留。', true); });
-      };
-      foot.append(remove); card.append(head, node('div', 'library-path', lib.path), stats, actions, foot); grid.append(card);
+      foot.append(remove); card.append(head, node('div', 'library-path', lib.path));
+      if (lib.account?.display_name) card.append(node('p', 'library-note', '账号：' + lib.account.display_name));
+      card.append(stats, actions, foot); grid.append(card);
     }
     if (!state.libraries.length) grid.append(node('div', 'panel empty', '还没有备份。在“导出任务”里完成一次导出，或者点击“添加已有备份”登记已有的备份文件夹。'));
   }
 
+  // 聚合页面：有两个以上已生成页面的备份时才出现入口；缓存可在设置里清除。
+  function renderUnified() {
+    const u = state.unified || {}, n = u.summary || {};
+    $('#unified-open').hidden = !u.available;
+    setText($('#unified-data'), u.cached ? `${fmt(n.backups)} 个备份 · ${fmt(n.messages)} 条消息 · ${size(u.bytes)}` : '暂无缓存');
+  }
+  $('#unified-clear').onclick = () => action(async () => { await post('/api/unified/clear'); toast('聚合页面缓存已清除，备份不受影响。', true); });
+
   function outputHint() {
     if (!state) return;
-    const value = $('#output').value.trim().replace(/(.)[\\/]+$/, '$1'), known = state.libraries.some(lib => lib.path === value);
-    setText($('#output-hint'), !value ? '' : known ? '这个位置已有备份：只下载新增内容，已下载的资源直接复用。' : '将在这个位置保存备份；如果文件夹里已有备份，会在它的基础上更新。');
+    const value = $('#output').value.trim().replace(/(.)[\\/]+$/, '$1'), known = state.libraries.find(lib => lib.path === value);
+    const owner = known?.account, other = owner?.user_id && owner.user_id !== state.session.account?.user_id;
+    setText($('#output-hint'), !value ? '' : other && state.session.accounts?.some(a => a.user_id === owner.user_id) ? `这个位置是账号“${owner.display_name}”的备份：会使用本机保存的该账号会话更新，只下载新增内容。`
+      : other ? `这个位置是账号“${owner.display_name}”的备份。要为当前账号导出，请换一个新的文件夹。`
+      : known ? '这个位置已有备份：只下载新增内容，已下载的资源直接复用。' : '将在这个位置保存备份；如果文件夹里已有备份，会在它的基础上更新。');
   }
   $('#output').addEventListener('input', outputHint);
 
@@ -238,10 +272,15 @@
 
   // ---- 任务 ----
   async function startJob(data) {
-    if (data.kind === 'export' && (!state.session.saved || state.session.invalid)) {
-      selectTab('account'); toast(state.session.invalid ? '登录会话已失效，请先重新登录。' : '请先登录。'); return;
+    if (data.kind === 'export') {
+      // 备份属于本机保存的另一个账号时，由那个账号的会话负责更新。
+      const s = state.session, target = data.output ? trim(data.output.trim()) : '', lib = state.libraries.find(l => data.library ? l.id === data.library : l.path === target);
+      const owner = lib?.account?.user_id, other = owner && owner !== s.account?.user_id ? (s.accounts || []).find(a => a.user_id === owner) : null;
+      if (other ? other.invalid : !s.saved || s.invalid) {
+        selectTab('account'); toast(other ? `账号“${other.display_name}”的会话已失效，请重新登录该账号。` : s.invalid ? '登录会话已失效，请先重新登录。' : '请先登录。'); return;
+      }
     }
-    if (data.output) await post('/api/settings', {output: data.output});
+    if (data.kind === 'export' && data.output) await post('/api/settings', {output: data.output});
     const result = await post('/api/jobs', data);
     ++refreshTicket; state.job = result.job; state.busy = true; lastActiveJob = result.job.id; renderJob(); updateControls();
   }
@@ -284,21 +323,30 @@
   const folderModes = {
     output: {title: '选择保存位置', select: '使用此位置', field: '#output'},
     default: {title: '选择默认保存位置', select: '使用此位置', field: '#default-output'},
-    import: {title: '添加已有备份', select: '添加此文件夹', hint: '进入备份文件夹本身（里面有 index.html 和 _data 文件夹），再点击“添加此文件夹”。'},
+    import: {title: '添加已有备份', select: '添加此文件夹', plain: true, hint: '进入备份文件夹本身（里面有 index.html 和 _data 文件夹），再点击“添加此文件夹”。'},
+    pack: {title: '导出备份包', select: '保存到此文件夹', plain: true, hint: '会在这个文件夹里生成一个 .zip 备份包，包含这个备份的全部数据和媒体（不含登录会话和已生成的页面）。在另一台电脑的控制台里用“导入备份包”即可还原。'},
+    package: {title: '导入备份包', select: '导入此备份包', plain: true, files: true, hint: '找到备份包（.zip 文件）并点选它。内容会解压到默认保存位置旁边的新文件夹里，并自动生成页面。'},
   };
-  let parent = '', current = '', chooseMode = 'output';
+  let parent = '', current = '', chooseMode = 'output', packTarget = null, chosenFile = '';
   async function folders(path, fallback = false) {
-    const v = await request('/api/folders?path=' + encodeURIComponent(path) + (fallback ? '&fallback=1' : ''));
+    const files = !!folderModes[chooseMode].files;
+    const v = await request('/api/folders?path=' + encodeURIComponent(path) + (fallback ? '&fallback=1' : '') + (files ? '&files=zip' : ''));
     current = v.path; parent = v.parent; $('#folder-path').value = v.path; $('#folder-up').disabled = v.parent === v.path;
+    chosenFile = ''; $('#folder-select').disabled = files;
     const list = $('#folder-list'); list.replaceChildren(); list.scrollTop = 0;
     for (const name of v.directories) { const b = node('button', '', name); b.type = 'button'; b.onclick = () => action(() => folders(trim(current) + '/' + name)); list.append(b); }
-    if (!v.directories.length) list.append(node('p', 'empty', '这里没有子文件夹。'));
+    for (const name of v.files || []) {
+      const b = node('button', 'file', name); b.type = 'button'; b.setAttribute('aria-pressed', 'false');
+      b.onclick = () => { chosenFile = name; list.querySelectorAll('.file').forEach(x => x.setAttribute('aria-pressed', String(x === b))); $('#folder-select').disabled = false; };
+      list.append(b);
+    }
+    if (!list.children.length) list.append(node('p', 'empty', files ? '这里没有子文件夹，也没有 .zip 备份包。' : '这里没有子文件夹。'));
   }
-  async function openFolder(mode) {
-    chooseMode = mode; const m = folderModes[mode], start = trim((m.field && $(m.field).value.trim()) || state.settings.output);
-    $('#folder-title').textContent = m.title; $('#folder-select').textContent = m.select;
+  async function openFolder(mode, lib = null) {
+    chooseMode = mode; packTarget = lib; const m = folderModes[mode], start = trim((m.field && $(m.field).value.trim()) || state.settings.output);
+    $('#folder-title').textContent = mode === 'pack' ? `导出“${lib.name}”的备份包` : m.title; $('#folder-select').textContent = m.select;
     $('#folder-hint').textContent = m.hint || '备份会保存在当前文件夹下这个名称的子文件夹里，不存在时自动创建。要直接使用当前文件夹，请把名称留空。';
-    $('#folder-name-field').hidden = mode === 'import';
+    $('#folder-name-field').hidden = !!m.plain;
     $('#folder-name').value = start.split(/[\\/]/).pop() || 'reparchive-backup';
     await folders(start.replace(/[\\/][^\\/]*$/, '') || '/', true); dialog.showModal();
   }
@@ -308,13 +356,17 @@
   $('#folder-up').onclick = () => action(() => folders(parent));
   $('#folder-path-form').onsubmit = e => { e.preventDefault(); action(() => folders($('#folder-path').value)); };
   $('#folder-select').onclick = () => action(async () => {
-    const name = chooseMode === 'import' ? '' : $('#folder-name').value.trim();
+    const name = folderModes[chooseMode].plain ? '' : $('#folder-name').value.trim();
     if (/[\\/]/.test(name) || name === '..' || name === '.') throw Error('请填写单个文件夹名称。');
     const value = name ? trim(current) + '/' + name : current;
     if (chooseMode === 'import') { await post('/api/libraries/import', {path: value}); toast('备份已添加。', true); }
+    else if (chooseMode === 'pack') await startJob({kind: 'pack', library: packTarget.id, output: current});
+    else if (chooseMode === 'package') { if (!chosenFile) throw Error('请先点选一个备份包。'); await startJob({kind: 'unpack', package: trim(current) + '/' + chosenFile}); }
     else { $(folderModes[chooseMode].field).value = value; outputHint(); }
     dialog.close();
   });
+  $('#import-package').onclick = () => action(() => openFolder('package'));
+
 
   // ---- 状态轮询 ----
   async function refresh() {
@@ -327,7 +379,7 @@
       toast(state.job.detail, state.job.state === 'complete' ? 'ok' : state.job.state === 'cancelled' ? 'info' : 'bad'); lastActiveJob = '';
     }
     if (attempt && ['expired', 'failed', 'cancelled', 'complete'].includes(state.session.sns?.state)) { const result = state.session.sns; clearSNS(); toast(result.detail, result.state === 'complete'); }
-    renderHistory(); renderLibraries(); renderNotices(); outputHint(); updateControls();
+    renderHistory(); renderLibraries(); renderUnified(); renderNotices(); outputHint(); updateControls();
   }
   function failed() { if (++failures >= 2 && !offline) { offline = true; renderNotices(); } }
   selectTab(location.hash.slice(1), false);
