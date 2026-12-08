@@ -34,7 +34,8 @@
   const seen = new Set();
   document.addEventListener('load', e => { if (e.target.tagName === 'IMG') seen.add(e.target.getAttribute('src')); }, true);
   function image(src, cls, alt = '', eager = false) { const i = el('img', cls), url = localURL(src); i.loading = eager || seen.has(url) ? 'eager' : 'lazy'; i.alt = alt; i.src = url; return i; }
-  function avatar(src, cls = 'avatar') { return src ? image(src, cls, '', true) : el('div', cls); }
+  // アイコンは小さく数も少ないので、復号も待たずにその場で描かせる（decoding=sync）。
+  function avatar(src, cls = 'avatar') { if (!src) return el('div', cls); const i = image(src, cls, '', true); i.decoding = 'sync'; return i; }
   function person(uid) { return archive.people.find(p => p.id === uid) || {name: '', avatar: ''}; }
   function segmented(options, current, onChange) {
     const group = el('div', 'segmented');
@@ -219,25 +220,47 @@
     for (const r of archive.rooms.filter(r => !uid || r.user === uid)) count += messagesOf(r).filter(m => saved.has('message:' + r.id + ':' + m.id)).length;
     return number(count) + ' 件';
   }
+  // 行は作り直さず、同じ要素を使い回して中身だけを更新する。アイコンの画像がその場に残るので、
+  // 画面を切り替えるたびに描き直されてちらつくことがない。CHATS の行と推しの行も、同じ人なら同じ要素を使う。
+  const sideRows = new Map(), sideEmpty = el('p', 'person-empty', '該当する推しはありません');
+  const roomsOf = {}; for (const r of archive.rooms) (roomsOf[r.user] ||= []).push(r);
+  const sideKey = r => { const p = person(r.user); return roomsOf[r.user].length === 1 && p.name === r.name && p.avatar === r.avatar ? r.user : 'room:' + r.id; };
+  function sideRow(key, name, picture) {
+    let row = sideRows.get(key);
+    if (!row || row.name !== name || row.picture !== picture) {
+      const node = button('', () => row.open(), 'room'), copy = el('div', 'room-copy'), small = el('small'), time = el('time');
+      copy.append(el('strong', '', name), small); node.append(avatar(picture), copy, time);
+      row = {name, picture, node, small, time}; sideRows.set(key, row);
+    }
+    return row;
+  }
+  // 推しの並びは CHATS と同じ順にする。同じ人が同じ位置に残り、行を動かさずに済む。
+  const roomOrder = new Map(); archive.rooms.forEach((r, i) => { if (!roomOrder.has(r.user)) roomOrder.set(r.user, i); });
+  const sidePeople = [...archive.people].sort((a, b) => (roomOrder.get(a.id) ?? Infinity) - (roomOrder.get(b.id) ?? Infinity));
+  let sideAll = null;
   function renderSidebar() {
     $('#side-title').textContent = {chats: 'CHATS', answers: 'リプライ', people: '推し', saved: '保存'}[view];
-    const target = $('#room-list'), filter = $('#room-search').value.toLowerCase(); target.replaceChildren();
-    const entry = (active, onClick, cls = 'room') => { const b = button('', onClick, cls); b.classList.toggle('active', active); b.setAttribute('aria-pressed', String(active)); return b; };
+    const target = $('#room-list'), filter = $('#room-search').value.toLowerCase(), list = [];
+    const mark = (node, active) => { node.classList.toggle('active', active); node.setAttribute('aria-pressed', String(active)); list.push(node); };
+    const show = (row, active, open, text, time = '') => { row.open = open; if (row.small.textContent !== text) row.small.textContent = text; if (row.time.textContent !== time) row.time.textContent = time; row.time.hidden = !time; mark(row.node, active); };
     if (view === 'chats') {
       for (const r of archive.rooms.filter(r => r.name.toLowerCase().includes(filter))) {
-        const b = entry(r.id === activeRoom?.id, () => selectRoom(r)), copy = el('div', 'room-copy'), latest = summary(r).latest;
-        copy.append(el('strong', '', r.name), el('small', '', latest?.text || (latest?.image ? '写真' : latest?.video ? '動画' : 'メッセージ')));
-        b.append(avatar(r.avatar), copy, el('time', '', latest?.date.slice(5, 10).replace('-', '/') || '')); target.append(b);
+        const latest = summary(r).latest;
+        show(sideRow(sideKey(r), r.name, r.avatar), r.id === activeRoom?.id, () => selectRoom(r),
+          latest?.text || (latest?.image ? '写真' : latest?.video ? '動画' : 'メッセージ'), latest?.date.slice(5, 10).replace('-', '/') || '');
       }
     } else {
-      const all = entry(!filters[view], () => selectPerson(''), 'room all-people'), mark = el('div', 'avatar'); mark.append(icon('people'));
-      all.append(mark, el('strong', '', 'すべての推し'), el('span', 'count', countFor(''))); target.append(all);
-      for (const p of archive.people.filter(p => p.name.toLowerCase().includes(filter))) {
-        const b = entry(p.id === filters[view], () => selectPerson(p.id)), copy = el('div', 'room-copy');
-        copy.append(el('strong', '', p.name), el('small', '', countFor(p.id))); b.append(avatar(p.avatar), copy); target.append(b);
+      if (!sideAll) {
+        const node = button('', () => selectPerson(''), 'room all-people'), icon_ = el('div', 'avatar'), count = el('span', 'count');
+        icon_.append(icon('people')); node.append(icon_, el('strong', '', 'すべての推し'), count); sideAll = {node, count};
       }
+      sideAll.count.textContent = countFor(''); mark(sideAll.node, !filters[view]);
+      for (const p of sidePeople.filter(p => p.name.toLowerCase().includes(filter))) show(sideRow(p.id, p.name, p.avatar), p.id === filters[view], () => selectPerson(p.id), countFor(p.id));
     }
-    if (!target.querySelector('.room:not(.all-people)')) target.append(el('p', 'person-empty', '該当する推しはありません'));
+    if (!list.some(node => !node.classList.contains('all-people'))) list.push(sideEmpty);
+    // 並びが変わったところだけを動かす。
+    list.forEach((node, i) => { if (target.children[i] !== node) target.insertBefore(node, target.children[i] || null); });
+    while (target.children.length > list.length) target.lastElementChild.remove();
   }
   $('#room-search').oninput = renderSidebar;
 
@@ -275,7 +298,7 @@
     // 最新や指定の場所に合わせている間は、その合わせ直しを描画の前に行う。
     if (hold) hold(); else if (shift) target.scrollTop += shift;
   });
-  function resetConversation() { stopPlayback(); hold = null; shownRange = null; found = null; anchoring?.disconnect(); }
+  function resetConversation() { stopPlayback(); hold = null; shownRange = null; found = null; anchoring?.disconnect(); galleryWatch?.disconnect(); galleryWatch = null; }
   function renderChat() {
     const room = activeRoom, all = messagesOf(room); resetConversation(); main.replaceChildren();
     const header = el('header', 'chat-header'), back = button('', () => go('chats'), 'back icon-button'), title = el('div', 'chat-title');
@@ -409,17 +432,108 @@
     const next = found.hits.slice(found.shown, found.shown + CHUNK); found.shown += next.length;
     target.append(...next.map(m => { const row = messageNode(m, found.room, {context: true, term: found.term}); anchoring?.observe(row); return row; }));
   }
+  // ---- 写真・動画の一覧 ----
+  // 元の写真は大きい（数 MB・千万画素級）。そのまま小さな枠に並べると、枠の数だけ原寸で復号することになり重い。
+  // そこで小さな画像を一度だけ作って並べ、作ったものはこのブラウザに保存して次回から使う。元の写真を読むのは拡大したときだけ。
+  // 作る処理は画面とは別のスレッド（Worker）で行う。同じことを画面側で行うと、Safari では一枚ごとに画面が止まる。
+  // Worker から写真を読めない環境（file:// で開いたページや古いブラウザ）では作らず、元の写真をそのまま遅延読み込みで並べる。
+  // どちらの場合も、一覧はスクロールに合わせて少しずつ足していく。
+  const THUMB = 360, PAGE = 60, MAKERS = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));   // 小さな画像の幅(px)、一度に足す枠の数、同時に作る数
+  const MAKER = `onmessage = async event => {
+    const {url, width} = event.data;
+    try {
+      if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') return postMessage({error: 'unsupported'});
+      let response; try { response = await fetch(url); } catch { return postMessage({error: 'unsupported'}); }
+      if (!response.ok) return postMessage({error: 'image'});
+      const picture = await createImageBitmap(await response.blob(), {resizeWidth: width, resizeQuality: 'high'});
+      const canvas = new OffscreenCanvas(picture.width, picture.height); canvas.getContext('2d').drawImage(picture, 0, 0); picture.close();
+      const blob = await canvas.convertToBlob({type: 'image/jpeg', quality: .82}), data = await blob.arrayBuffer();
+      postMessage({type: blob.type, data}, [data]);
+    } catch { postMessage({error: 'image'}); }
+  };`;
+  const thumbStore = (() => {
+    let opened;
+    try {
+      opened = new Promise((resolve, reject) => {
+        const request = indexedDB.open('reparchive-thumbnails', 1);
+        request.onupgradeneeded = () => request.result.createObjectStore('thumbnails');
+        request.onsuccess = () => resolve(request.result); request.onerror = request.onblocked = () => reject(request.error);
+      });
+    } catch (e) { opened = Promise.reject(e); }
+    // 保存できない環境（プライベートブラウズなど）では、その場かぎりで作って使う。
+    const run = (mode, action) => opened.then(db => new Promise((resolve, reject) => {
+      const request = action(db.transaction('thumbnails', mode).objectStore('thumbnails'));
+      request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+    })).catch(() => undefined);
+    return {get: key => run('readonly', store => store.get(key)), put: (key, value) => run('readwrite', store => store.put(value, key))};
+  })();
+  const original = src => new URL(localURL(src), location.href).href, thumbKey = src => 'v1:' + THUMB + ':' + original(src);
+  const thumbReady = new Map(), thumbJobs = new Map(), makeQueue = [];
+  let makers = null, idleMakers = [], thumbsOff = false, galleryWatch = null;
+  function pump() {
+    if (!makers) {
+      try {
+        const source = URL.createObjectURL(new Blob([MAKER], {type: 'text/javascript'}));
+        makers = Array.from({length: MAKERS}, () => { const maker = new Worker(source); maker.onmessage = e => finish(maker, e.data); maker.onerror = () => finish(maker, {error: 'unsupported'}); return maker; });
+      } catch { makers = []; thumbsOff = true; }
+      idleMakers = [...makers];
+    }
+    while (makeQueue.length && (thumbsOff || idleMakers.length)) {
+      const job = makeQueue.pop();   // 後から頼まれたもの（いま見えているもの）を先に作る
+      if (thumbsOff) job.reject(new Error('unsupported'));
+      else if (!job.wanted()) job.reject(Object.assign(new Error('skipped'), {skipped: true}));   // もう近くにない枠の分は作らない
+      else { const maker = idleMakers.pop(); maker.job = job; maker.postMessage({url: job.url, width: THUMB}); }
+    }
+  }
+  function finish(maker, message) {
+    const job = maker.job; maker.job = null; idleMakers.push(maker);
+    if (message.error === 'unsupported') thumbsOff = true;
+    if (job) message.error ? job.reject(new Error(message.error)) : job.resolve(message);
+    pump();
+  }
+  function thumbnail(src, wanted) {
+    const key = thumbKey(src);
+    if (!thumbJobs.has(key)) thumbJobs.set(key, (async () => {
+      let made = await thumbStore.get(key);
+      if (!made) { made = await new Promise((resolve, reject) => { makeQueue.push({url: original(src), wanted, resolve, reject}); pump(); }); thumbStore.put(key, made); }
+      const result = URL.createObjectURL(new Blob([made.data], {type: made.type}));
+      thumbReady.set(key, result); return result;
+    })().catch(e => { thumbJobs.delete(key); throw e; }));
+    return thumbJobs.get(key);
+  }
+  function showThumb(tile, url) { const node = el('img'); node.decoding = 'sync'; node.alt = ''; node.src = url; tile.prepend(node); }
   function renderGallery(room) {
     const gallery = el('div', 'gallery'), items = mediaOf(room).reverse(); main.append(gallery);   // 新しい順
     if (!items.length) { gallery.append(el('div', 'empty', '写真・動画はありません')); return; }
-    let month = '', grid;
-    for (const m of items) {
-      if (m.date.slice(0, 7) !== month) { month = m.date.slice(0, 7); grid = el('div', 'thumbs'); gallery.append(el('h3', '', formatMonth(month)), grid); }
-      const thumb = button('', () => openMedia(room, m.id, items), 'thumb'); thumb.setAttribute('aria-label', formatDay(day(m)) + (m.video ? ' の動画' : ' の写真'));
-      if (m.image || m.poster) thumb.append(image(m.image || m.poster, '', ''));
-      if (m.video) thumb.append(el('span', 'badge', '▶ 動画'));
-      grid.append(thumb);
-    }
+    const waiting = new Map();   // まだ絵のない枠 → 元の写真
+    const settle = (tile, fill) => { if (waiting.has(tile)) { const src = waiting.get(tile); waiting.delete(tile); watch.unobserve(tile); fill(src); } };
+    const request = tile => thumbnail(waiting.get(tile), () => tile.near && tile.isConnected).then(
+      url => settle(tile, () => showThumb(tile, url)),
+      e => {
+        if (!e.skipped) settle(tile, src => tile.prepend(image(src, '', '')));   // 作れなかったら元の写真をそのまま使う
+        else if (tile.near && tile.isConnected && waiting.has(tile)) request(tile);
+      });
+    // 近づいた枠から作る。
+    const watch = galleryWatch = new IntersectionObserver(entries => {
+      for (const entry of entries) { entry.target.near = entry.isIntersecting; if (entry.isIntersecting && waiting.has(entry.target)) request(entry.target); }
+    }, {root: gallery, rootMargin: '600px 0px'});
+    let shown = 0, month = '', grid;
+    const more = () => {
+      for (const m of items.slice(shown, shown + PAGE)) {
+        if (m.date.slice(0, 7) !== month) { month = m.date.slice(0, 7); grid = el('div', 'thumbs'); gallery.append(el('h3', '', formatMonth(month)), grid); }
+        const tile = button('', () => openMedia(room, m.id, items), 'thumb'); tile.setAttribute('aria-label', formatDay(day(m)) + (m.video ? ' の動画' : ' の写真'));
+        // 動画の表紙はもともと小さいのでそのまま使う。写真は小さな画像に置き換える。
+        if (!m.image) { if (m.poster) tile.append(image(m.poster, '', '')); }
+        else if (thumbsOff) tile.append(image(m.image, '', ''));
+        else if (thumbReady.has(thumbKey(m.image))) showThumb(tile, thumbReady.get(thumbKey(m.image)));
+        else { waiting.set(tile, m.image); watch.observe(tile); }
+        if (m.video) tile.append(el('span', 'badge', '▶ 動画'));
+        grid.append(tile);
+      }
+      shown = Math.min(items.length, shown + PAGE);
+    };
+    gallery.onscroll = () => { if (shown < items.length && gallery.scrollHeight - gallery.scrollTop - gallery.clientHeight < NEAR) more(); };
+    more();
   }
 
   // ---- リプライ・推し・保存 ----
