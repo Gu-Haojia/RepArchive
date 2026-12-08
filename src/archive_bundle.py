@@ -18,6 +18,10 @@ DATABASE = 'archive.sqlite3'
 JUNK = ('.DS_Store', 'Thumbs.db', '.archive.lock')
 JUNK_SUFFIXES = ('.part', '.building', '-wal', '-shm', '-journal')
 MEDIA_KEYS = ('image', 'video', 'poster', 'senderAvatar')
+OUTGOING_MEDIA = ('image_url', 'video_url', 'video_thumbnail_jpeg_url', 'video_thumbnail_gif_url')
+# _data 里另外存着聊天原文的位置：接口原始响应、旧版可读页及其入口。页面生成用不到它们；
+# 不带自己发出的消息时整体略过，下次“更新资源”会重新写入。
+OUTGOING_COPIES = ('raw/chat', 'chats', 'index.html')
 UNIFIED_NOTE = '聚合页面把多个备份的内容放在一起显示，重复的消息和回答只显示一份；内容以各备份为准。'
 
 
@@ -182,6 +186,70 @@ def unify(target, roots):
     return summary
 
 
+def strings(value):
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        value = list(value.values())
+    return set().union(*map(strings, value)) if isinstance(value, list) else set()
+
+
+def left_out(relative, skip):
+    return relative in skip or any(relative == item or relative.startswith(item + '/') for item in OUTGOING_COPIES)
+
+
+def strip_outgoing(database, data):
+    """从数据库副本里删除自己发出的消息，以及只有这些消息用到的媒体记录。data 只读取，不改动。
+    没有这样的消息时返回 None；否则返回删除的条数、不应带上的媒体文件（相对 _data）和改写后的清单与报告。"""
+    account = (site.read_json(data / 'account_identity.json', {}) or {}).get('user_id')
+    if not account:
+        raise ValueError('这个备份没有记录账号身份，无法识别哪些消息是自己发出的。')
+    db = sqlite3.connect(database)
+    try:
+        # 同一个文件常登记在多个地址下（每次读取的临时签名不同），所以按文件而不是按地址判断。
+        paths = dict(db.execute('SELECT url,path FROM assets'))
+        own, skip, needed = [], set(), set()
+        for room, message_id, raw in db.execute('SELECT room,id,json FROM messages'):
+            value = json.loads(raw)
+            files = {paths[value[key]] for key in OUTGOING_MEDIA if value.get(key) in paths}
+            if (value.get('user_profile') or {}).get('user_id') == account:
+                own.append((room, message_id))
+                skip |= files
+            else:
+                needed |= files
+        if not own:
+            return None
+        # 别处还在用的文件留下：其他消息，以及资料、回答等元数据。
+        skip -= needed
+        if skip:
+            for path in sorted((data / 'metadata').rglob('*.json')):
+                skip -= {paths[text] for text in strings(site.read_json(path, None)) if text in paths}
+        db.executemany('DELETE FROM messages WHERE room=? AND id=?', own)
+        db.executemany('DELETE FROM assets WHERE path=?', [(path,) for path in skip])
+        db.commit()
+        db.execute('VACUUM')  # 不在数据库文件里留下已删除的内容
+        manifest = [dict(zip(('url', 'path', 'size', 'sha256'), row)) for row in db.execute('SELECT url,path,size,sha256 FROM assets ORDER BY path')]
+        media = db.execute('SELECT count(*),coalesce(sum(size),0) FROM (SELECT path,max(size) AS size FROM assets GROUP BY path)').fetchone()
+        report = site.read_json(data / 'report.json', None)
+        if isinstance(report, dict):
+            # 报告里的数量与时间范围改成与实际内容一致，并记下略过了多少条。
+            urls = db.execute('SELECT count(*),coalesce(sum(size),0) FROM assets').fetchone()
+            fresh = {'media_downloaded': urls[0], 'media_bytes': urls[1], 'media_url_count': urls[0], 'total_media_downloaded': media[0], 'total_media_bytes': media[1]}
+            report.update({key: value for key, value in fresh.items() if key in report}, outgoing_messages_excluded=len(own))
+            for room in report.get('rooms') or []:
+                if isinstance(room, dict) and 'message_count' in room:
+                    count, first, last = db.execute('SELECT count(*),min(timestamp),max(timestamp) FROM messages WHERE room=?', (room.get('room_id'),)).fetchone()
+                    room['message_count'] = count
+                    for key, stamp in (('earliest_jst', first), ('latest_jst', last)):
+                        room.pop(key, None)
+                        if stamp is not None:
+                            room[key] = datetime.fromtimestamp(stamp, JST).isoformat()
+    finally:
+        db.close()
+    return {'messages': len(own), 'skip': {str(path).replace('\\', '/') for path in skip}, 'media': media,
+            'files': {'media_manifest.json': manifest, 'report.json': report if isinstance(report, dict) else None}}
+
+
 def package_files(data):
     result = []
     for folder, directories, names in os.walk(data, followlinks=False):
@@ -194,8 +262,9 @@ def package_files(data):
 
 
 @site.locked
-def pack(root, destination, progress=lambda **kw: None, cancel=None):
-    """把一个备份的全部数据写成单个备份包，供另一台电脑导入。不含登录会话。"""
+def pack(root, destination, progress=lambda **kw: None, cancel=None, outgoing=True):
+    """把一个备份的全部数据写成单个备份包，供另一台电脑导入。不含登录会话。
+    outgoing=False 时不带自己发出的消息及其附件；备份本身不受影响。"""
     root, data = site.prepare(root)
     if not (data / DATABASE).is_file():
         raise ValueError('此目录尚无备份数据，请先导出。')
@@ -225,26 +294,39 @@ def pack(root, destination, progress=lambda **kw: None, cancel=None):
         finally:
             source.close()
             copy.close()
+        removed, rewritten = None if outgoing else strip_outgoing(snapshot, data), {}
+        if removed:
+            files = [path for path in files if not left_out(path.relative_to(data).as_posix(), removed['skip'])]
+            present = {path.relative_to(data).as_posix() for path in files}
+            rewritten = {name: json.dumps(value, ensure_ascii=False, indent=2).encode() for name, value in removed['files'].items() if name in present and value is not None}
+            fresh = {'messages': summary.get('messages', 0) - removed['messages'], 'mediaFiles': removed['media'][0], 'mediaBytes': removed['media'][1]}
+            summary = {**summary, **{key: value for key, value in fresh.items() if key in summary}}
+            total = snapshot.stat().st_size + sum(len(rewritten[name]) if name in rewritten else (data / name).stat().st_size for name in present)
         with zipfile.ZipFile(partial, 'w', zipfile.ZIP_STORED, allowZip64=True, strict_timestamps=False) as archive:
             archive.writestr(PACKAGE, json.dumps({'format': 'reparchive-package', 'version': 1, 'created': datetime.now(JST).isoformat(),
-                                                  'name': root.name, 'summary': summary,
+                                                  'name': root.name, 'summary': summary, 'outgoing': bool(outgoing),
                                                   'files': len(files) + 1, 'bytes': total}, ensure_ascii=False, indent=2))
             archive.write(snapshot, '_data/' + DATABASE)
             for index, path in enumerate(files):
                 check_cancel(cancel)
                 if index % 20 == 0:
                     progress(state='packing', detail='正在写入备份包', media_done=index, media_total=len(files))
-                archive.write(path, '_data/' + path.relative_to(data).as_posix())
+                relative = path.relative_to(data).as_posix()
+                if relative in rewritten:
+                    archive.writestr('_data/' + relative, rewritten[relative])
+                else:
+                    archive.write(path, '_data/' + relative)
         partial.replace(final)
     finally:
         partial.unlink(missing_ok=True)
         snapshot.unlink(missing_ok=True)
     progress(media_done=len(files), media_total=len(files))
-    return {'file': str(final), 'files': len(files) + 1, 'bytes': final.stat().st_size}
+    return {'file': str(final), 'files': len(files) + 1, 'bytes': final.stat().st_size, 'outgoing_removed': removed['messages'] if removed else 0}
 
 
-def unpack(package, target, progress=lambda **kw: None, cancel=None):
-    """把备份包还原到一个新的文件夹并生成页面。只接受包内 _data 下的普通文件。"""
+def unpack(package, target, progress=lambda **kw: None, cancel=None, outgoing=True):
+    """把备份包还原到一个新的文件夹并生成页面。只接受包内 _data 下的普通文件。
+    outgoing=False 时不导入自己发出的消息及其附件；备份包本身不受影响。"""
     package = Path(package).expanduser().resolve()
     if not package.is_file() or not zipfile.is_zipfile(package):
         raise ValueError('请选择 RepArchive 导出的备份包（.zip 文件）。')
@@ -260,7 +342,9 @@ def unpack(package, target, progress=lambda **kw: None, cancel=None):
             if not prefixes:
                 raise ValueError('这个压缩包里没有 RepArchive 备份数据。')
             base = prefixes[0] + '_data/'
-            entries = []
+            if not outgoing and base + 'account_identity.json' not in archive.namelist():
+                raise ValueError('这个备份包没有记录账号身份，无法识别哪些消息是自己发出的。')
+            entries, removed = [], None
             for info in infos:
                 if info.is_dir() or not info.filename.startswith(base) or stat.S_ISLNK(info.external_attr >> 16):
                     continue
@@ -291,11 +375,27 @@ def unpack(package, target, progress=lambda **kw: None, cancel=None):
                         db.execute('SELECT count(*) FROM assets').fetchone()
                     finally:
                         db.close()
+                    removed = None if outgoing else strip_outgoing(data / DATABASE, data)
+                    if removed:
+                        # 只动本次导入刚解压出来的文件。
+                        for relative in filter(None, map(safe_relative, sorted(removed['skip']))):
+                            path = data.joinpath(*relative.parts)
+                            if path.is_file() and not path.is_symlink():
+                                path.unlink()
+                        for name in OUTGOING_COPIES:
+                            path = data / name
+                            if path.is_dir() and not path.is_symlink():
+                                shutil.rmtree(path)
+                            else:
+                                path.unlink(missing_ok=True)
+                        for name, value in removed['files'].items():
+                            if value is not None and (data / name).is_file():
+                                json_write(data / name, value)
                 except BaseException:
                     # 这里只会删除本次导入刚写入的内容：导入位置事先确认过是空的。
                     shutil.rmtree(data, ignore_errors=True)
                     raise
                 progress(media_done=len(entries), media_total=len(entries))
-                return site.generate(target, progress, cancel)
+                return {**site.generate(target, progress, cancel), 'outgoing_removed': removed['messages'] if removed else 0}
     except (zipfile.BadZipFile, sqlite3.DatabaseError, EOFError):
         raise ValueError('备份包已损坏或不完整，无法导入。')

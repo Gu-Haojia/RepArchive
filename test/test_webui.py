@@ -44,6 +44,14 @@ class WebUITest(unittest.TestCase):
         status,headers,body=self.request(path,headers={'Range':'bytes=1-2'})
         self.assertEqual(status,206);self.assertEqual(body,b'pe');self.assertEqual(headers['Content-Range'],'bytes 1-2/4')
         self.assertEqual(self.request(path,headers={'Range':'bytes=10-'})[0],416)
+        # 文件未变时浏览器可以复用已有的副本；文件变了或请求片段时照常返回内容。
+        status,headers,body=self.request(path);tag=headers['ETag']
+        self.assertEqual((status,headers['Cache-Control']),(200,'no-cache'))
+        status,headers,body=self.request(path,headers={'If-None-Match':tag})
+        self.assertEqual((status,body,headers['ETag']),(304,b'',tag))
+        self.assertEqual(self.request(path,headers={'If-None-Match':'W/'+tag+', "other"'})[0],304)
+        self.assertEqual(self.request(path,headers={'If-None-Match':'"other"'})[0],200)
+        self.assertEqual(self.request(path,headers={'If-None-Match':tag,'Range':'bytes=1-2'})[0],206)
         self.assertEqual(self.request(path,headers={'Range':'bytes=-0'})[0],416)
         self.assertEqual(self.request(path,method='HEAD')[2],b'')
         self.controller.token_path.write_text('should-never-leak')
@@ -91,7 +99,7 @@ class WebUITest(unittest.TestCase):
         with patch.object(webui, 'ROOT', moved):
             controller = webui.Controller(state_dir=moved / '.private')
             restored = webui.Controller(state_dir=moved / '.private')
-        self.assertEqual(controller.settings['output'], str(moved / 'exports/account'))
+        self.assertEqual(controller.settings['output'], str(moved / 'exports'))  # 默认保存位置是备份所在的文件夹
         self.assertEqual(controller.settings['libraries'], [{'id': 'existing-link', 'path': str(moved / 'exports/account')}])
         self.assertEqual(restored.settings, controller.settings)
         self.assertEqual(controller.register(moved / 'exports/account'), 'existing-link')
@@ -109,7 +117,7 @@ class WebUITest(unittest.TestCase):
         with patch.object(webui, 'ROOT', moved):
             controller = webui.Controller(state_dir=moved / '.private')
         self.assertEqual(controller.settings['project_root'], str(moved))
-        self.assertEqual(controller.settings['output'], str(moved / 'custom/my backup'))
+        self.assertEqual(controller.settings['output'], str(moved / 'custom'))
         self.assertEqual(controller.library('internal')['path'], str(moved / 'custom/my backup'))
         self.assertEqual(controller.library('external')['path'], external)
         self.assertEqual(controller.library('missing')['path'], missing_external)

@@ -73,7 +73,7 @@ class WindowsEncodingTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / '备份 日本語'
-        self.controller = webui.Controller(self.root, Path(self.temp.name) / 'state')
+        self.controller = webui.Controller(self.root.parent, Path(self.temp.name) / 'state')
         self.controller.token_path.write_text('00000000-0000-0000-0000-000000000000', encoding='utf-8')
 
     def export(self, gbk=False):

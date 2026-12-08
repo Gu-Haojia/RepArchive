@@ -52,7 +52,7 @@
     <form id="export-form">
       <label for="output">保存位置</label>
       <div class="path-row">
-        <input id="output" required spellcheck="false" autocomplete="off" placeholder="备份文件夹的完整路径">
+        <input id="output" required spellcheck="false" autocomplete="off" placeholder="备份文件夹的完整路径（登录后自动填入）">
         <button type="button" class="button" data-browse="output">选择…</button>
       </div>
       <p id="output-hint" class="hint"></p>
@@ -166,6 +166,7 @@
           <input id="default-output" required spellcheck="false" autocomplete="off">
           <button type="button" class="button" data-browse="default">选择…</button>
         </div>
+        <p class="hint">各账号的备份保存在这个文件夹里，每个账号一个子文件夹；导入的备份包也解压到这里。</p>
         <button class="button" type="submit">保存设置</button>
       </form>
       <hr>
@@ -205,6 +206,7 @@
     <label for="folder-name">备份文件夹名称</label>
     <input id="folder-name" value="reparchive-backup" spellcheck="false" autocomplete="off">
   </div>
+  <label id="folder-outgoing-field" class="check" hidden><input type="checkbox" id="folder-outgoing" checked> 包含自己发出的消息</label>
   <p id="folder-hint" class="hint"></p>
   <div class="actions end"><button type="button" id="folder-select" class="button primary">使用此位置</button></div>
 </dialog>

@@ -135,6 +135,8 @@ input::placeholder { color: var(--muted); opacity: 1; }
 
 /* ---- 会話 ---- */
 .conversation { position: relative; flex: 1; overflow: auto; padding: 8px 32px 28px; }
+/* 写真の読み込みなどで上の行の高さが変わったときの位置合わせは viewer.js が行う。 */
+#main > .conversation { overflow-anchor: none; }
 .date-divider { position: sticky; top: 8px; z-index: 2; width: fit-content; margin: 18px auto 12px; padding: 2px 12px; border-radius: 999px; background: var(--surface); box-shadow: 0 0 0 1px var(--line), var(--shadow); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .message-row { display: flex; align-items: flex-end; gap: 8px; margin: 8px 0; scroll-margin: 80px; }
 .message-row .avatar { align-self: flex-start; width: 32px; height: 32px; }

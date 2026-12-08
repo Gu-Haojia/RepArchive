@@ -361,6 +361,8 @@ dialog::backdrop { background: #0f171380; }
 .places button:hover { border-color: var(--accent); color: var(--accent); }
 .places button[aria-current=true] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 #folder-list button .chip { margin-left: 8px; }
+label.check { display: flex; align-items: center; gap: 8px; width: fit-content; margin: 14px 0 0; font-weight: 500; cursor: pointer; }
+label.check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 #folder-list { height: 240px; margin: 12px 0 0; border: 1px solid var(--line); border-radius: 8px; overflow: auto; }
 #folder-list button { display: block; width: 100%; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--ink-2); font-size: 13px; text-align: left; }
 #folder-list button:hover { background: var(--accent-soft); color: var(--accent); }

@@ -14,6 +14,9 @@
   };
   const loaded = {}, pending = {}, filters = {answers: '', people: '', saved: ''};
   let activeRoom = null, view = '', query = '', mode = 'messages', appliedHash = null;
+  let shownRange = null, found = null;   // 会話に出している範囲と、検索結果の表示状況
+  const LOADING_AFTER = 250;   // この時間(ms)で読めなければ「読み込み中」を出す
+  const WINDOW = 120, CHUNK = 80, LIMIT = 360, NEAR = 1500;   // 最初に描く件数、一度に足す件数、保つ上限、端とみなす距離(px)
   let pendingJump = null, hold = null, playingMedia = null, box = null, swipe = null, answerQuery = '', cardsMode = false;
 
   // ---- 部品 ----
@@ -24,8 +27,14 @@
     svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true'); path.setAttribute('d', ICONS[name]); svg.append(path); return svg;
   }
   const localURL = path => path.split('/').map(encodeURIComponent).join('/');
-  function image(src, cls, alt = '') { const i = el('img', cls); i.src = localURL(src); i.alt = alt; i.loading = 'lazy'; return i; }
-  function avatar(src, cls = 'avatar') { return src ? image(src, cls) : el('div', cls); }
+  // 写真は近づいてから読み込む（lazy）。loading は src より先に指定する：Safari は src を入れた時点で読み込みを始めるので、
+  // 順序が逆だと遅延にならず、会話を開いただけで中の写真をすべて取得してしまう。
+  // 一度読み込んだ画像と数の少ないアイコンは eager にする。ブラウザが持っている画像はその場で表示され、
+  // 画面を切り替えるたびに一瞬空白になったり、高さが後から変わったりしない。
+  const seen = new Set();
+  document.addEventListener('load', e => { if (e.target.tagName === 'IMG') seen.add(e.target.getAttribute('src')); }, true);
+  function image(src, cls, alt = '', eager = false) { const i = el('img', cls), url = localURL(src); i.loading = eager || seen.has(url) ? 'eager' : 'lazy'; i.alt = alt; i.src = url; return i; }
+  function avatar(src, cls = 'avatar') { return src ? image(src, cls, '', true) : el('div', cls); }
   function person(uid) { return archive.people.find(p => p.id === uid) || {name: '', avatar: ''}; }
   function segmented(options, current, onChange) {
     const group = el('div', 'segmented');
@@ -47,7 +56,7 @@
   const number = n => n.toLocaleString('ja-JP');
   const enc = encodeURIComponent, wide = () => matchMedia('(min-width:701px)').matches;
 
-  // ---- テーマ：色と外観はこのブラウザに保存する ----
+  // ---- 表示設定：色・外観・自分のメッセージの表示はこのブラウザに保存する ----
   const THEME_KEY = 'reparchive-theme', DEFAULT_ACCENT = '#ff4f84';
   const PRESETS = [['ピンク', '#ff4f84'], ['レッド', '#e5484d'], ['オレンジ', '#f76b15'], ['イエロー', '#e2a400'], ['グリーン', '#2f9e62'], ['ティール', '#12a594'], ['ブルー', '#3e7bfa'], ['パープル', '#8e4ec6'], ['グレー', '#6b6f7b']];
   let theme; try { theme = JSON.parse(localStorage.getItem(THEME_KEY)) || {}; } catch { theme = {}; }
@@ -77,6 +86,25 @@
   }
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   applyTheme();
+
+  // ---- 自分が送ったメッセージ：隠すと、会話・検索・写真・保存・件数のすべてから外れる ----
+  const hideOutgoing = () => theme.outgoing === 'hide';
+  const shown = list => hideOutgoing() ? list.filter(m => m.outgoing !== true) : list;
+  const messagesOf = room => shown(loaded[room.id] || []);
+  // 一覧の件数と最新メッセージ。隠しているときは読み込んだ会話から数え直す。
+  function summary(room) {
+    if (!hideOutgoing()) return room;
+    if (loaded[room.id]) { const list = messagesOf(room); return {count: list.length, latest: list[list.length - 1] || null}; }
+    return {count: room.count, latest: room.latest?.outgoing ? null : room.latest};
+  }
+  function loadSummaries() { if (hideOutgoing()) Promise.all(archive.rooms.map(loadRoom)).then(renderSidebar, () => {}); }
+  function setOutgoing(value) {
+    // 会話を読んでいる途中なら、いま見えている相手のメッセージの位置を保つ。
+    const target = view === 'chats' && mode === 'messages' && !query.trim() && main.querySelector('.conversation'), place = target && position(target);
+    setTheme({outgoing: value});
+    if (place) pendingJump = place;
+    renderSidebar(); renderView(); loadSummaries();
+  }
 
   // ---- 再生は同時に一つだけ ----
   function stopPlayback() { if (playingMedia) { playingMedia.pause(); playingMedia = null; } }
@@ -114,7 +142,7 @@
   }
 
   // ---- 写真・動画ビューア：前後に送れる全画面表示 ----
-  const mediaOf = room => (loaded[room.id] || []).filter(m => m.image || m.video);
+  const mediaOf = room => messagesOf(room).filter(m => m.image || m.video);
   function openMedia(room, id, items = mediaOf(room)) {
     const index = items.findIndex(m => m.id === id); if (index < 0) return;
     stopPlayback(); box = {room, items, index}; if (!lightbox.open) lightbox.showModal(); showMedia(true);
@@ -186,9 +214,9 @@
   // ---- サイドバー ----
   function countFor(uid) {
     if (view === 'answers') return number(archive.answers.filter(a => !uid || a.user === uid).length) + ' リプライ';
-    if (view === 'people') return number(archive.rooms.filter(r => !uid || r.user === uid).reduce((n, r) => n + r.count, 0)) + ' メッセージ';
+    if (view === 'people') return number(archive.rooms.filter(r => !uid || r.user === uid).reduce((n, r) => n + summary(r).count, 0)) + ' メッセージ';
     let count = archive.answers.filter(a => (!uid || a.user === uid) && saved.has('answer:' + a.id)).length;
-    for (const r of archive.rooms.filter(r => !uid || r.user === uid)) count += (loaded[r.id] || []).filter(m => saved.has('message:' + r.id + ':' + m.id)).length;
+    for (const r of archive.rooms.filter(r => !uid || r.user === uid)) count += messagesOf(r).filter(m => saved.has('message:' + r.id + ':' + m.id)).length;
     return number(count) + ' 件';
   }
   function renderSidebar() {
@@ -197,9 +225,9 @@
     const entry = (active, onClick, cls = 'room') => { const b = button('', onClick, cls); b.classList.toggle('active', active); b.setAttribute('aria-pressed', String(active)); return b; };
     if (view === 'chats') {
       for (const r of archive.rooms.filter(r => r.name.toLowerCase().includes(filter))) {
-        const b = entry(r.id === activeRoom?.id, () => selectRoom(r)), copy = el('div', 'room-copy');
-        copy.append(el('strong', '', r.name), el('small', '', r.latest?.text || (r.latest?.image ? '写真' : r.latest?.video ? '動画' : 'メッセージ')));
-        b.append(avatar(r.avatar), copy, el('time', '', r.latest?.date.slice(5, 10).replace('-', '/') || '')); target.append(b);
+        const b = entry(r.id === activeRoom?.id, () => selectRoom(r)), copy = el('div', 'room-copy'), latest = summary(r).latest;
+        copy.append(el('strong', '', r.name), el('small', '', latest?.text || (latest?.image ? '写真' : latest?.video ? '動画' : 'メッセージ')));
+        b.append(avatar(r.avatar), copy, el('time', '', latest?.date.slice(5, 10).replace('-', '/') || '')); target.append(b);
       }
     } else {
       const all = entry(!filters[view], () => selectPerson(''), 'room all-people'), mark = el('div', 'avatar'); mark.append(icon('people'));
@@ -222,15 +250,34 @@
   async function openChat() {
     const room = activeRoom, current = () => activeRoom === room && view === 'chats';
     if (!loaded[room.id]) {
-      main.replaceChildren(el('div', 'empty', '読み込み中…'));
-      try { await loadRoom(room); } catch (e) { if (current()) main.replaceChildren(el('div', 'empty', e.message)); return; }
+      // たいていすぐ読めるので、「読み込み中」は少し待ってから出す。切り替えのたびに一瞬だけ出て、ちらつくのを避ける。
+      const waiting = setTimeout(() => { if (current()) main.replaceChildren(el('div', 'empty', '読み込み中…')); }, LOADING_AFTER);
+      try { await loadRoom(room); } catch (e) { if (current()) main.replaceChildren(el('div', 'empty', e.message)); return; } finally { clearTimeout(waiting); }
     }
     if (current()) renderChat();
   }
   // 画像の読み込みで高さが変わっても、狙った位置を保つ。ユーザーが操作したら手放す。
   function keep(fn) { hold = fn; fn(); requestAnimationFrame(() => { if (hold === fn) fn(); }); }
+  // いま見えている位置：先頭に見えている相手のメッセージと、そのずれ。描き直しても同じ場所に戻れる。
+  function position(target) {
+    const row = [...target.querySelectorAll('.message-row:not(.outgoing)')].find(node => node.offsetTop + node.offsetHeight > target.scrollTop);
+    return row ? {message: row.dataset.message, offset: row.offsetTop - target.scrollTop} : null;
+  }
+  // 上にある行の高さが変わったら（写真の読み込みなど）、その分だけ送って見ている場所を保つ。
+  // ブラウザ任せ（overflow-anchor）は Safari で効かない場面があるので CSS で切り、どのブラウザでも同じ方法で行う。
+  const heights = new WeakMap();
+  const anchoring = !window.ResizeObserver ? null : new ResizeObserver(entries => {
+    const target = main.querySelector('.conversation'); let shift = 0;
+    for (const entry of entries) {
+      const height = entry.contentRect.height, before = heights.get(entry.target); heights.set(entry.target, height);
+      if (target && before !== undefined && entry.target.isConnected && entry.target.offsetTop < target.scrollTop) shift += height - before;
+    }
+    // 最新や指定の場所に合わせている間は、その合わせ直しを描画の前に行う。
+    if (hold) hold(); else if (shift) target.scrollTop += shift;
+  });
+  function resetConversation() { stopPlayback(); hold = null; shownRange = null; found = null; anchoring?.disconnect(); }
   function renderChat() {
-    const room = activeRoom, all = loaded[room.id]; stopPlayback(); hold = null; main.replaceChildren();
+    const room = activeRoom, all = messagesOf(room); resetConversation(); main.replaceChildren();
     const header = el('header', 'chat-header'), back = button('', () => go('chats'), 'back icon-button'), title = el('div', 'chat-title');
     const range = all.length ? formatDay(day(all[0])) + ' – ' + formatDay(day(all[all.length - 1])) : '';
     back.append(icon('back')); back.setAttribute('aria-label', '一覧に戻る');
@@ -240,12 +287,13 @@
     if (mode === 'media') { pendingJump = null; return renderGallery(room); }
 
     const toolbar = el('div', 'toolbar'), search = el('input'), count = el('span', 'result-count'), calendar = el('input'), conversation = el('div', 'conversation');
-    const latest = button('', () => keep(() => { conversation.scrollTop = conversation.scrollHeight; }), 'to-latest');
+    // 最新まで出ていればそこへ送るだけ。途中を見ているときは最新の部分を描き直す。
+    const latest = button('', () => shownRange && shownRange.end < shownRange.all.length ? renderMessages('latest') : keep(() => { conversation.scrollTop = conversation.scrollHeight; }), 'to-latest');
     let beforeSearch = null;
     search.type = 'search'; search.placeholder = 'メッセージを検索'; search.setAttribute('aria-label', 'メッセージを検索'); search.value = query;
     search.oninput = () => {
-      const was = query.trim(), now = search.value.trim(); if (!was && now) beforeSearch = conversation.scrollTop;
-      query = search.value; if (was !== now) renderMessages(now ? null : beforeSearch === null ? 'latest' : {top: beforeSearch});
+      const was = query.trim(), now = search.value.trim(); if (!was && now) beforeSearch = position(conversation);
+      query = search.value; if (was !== now) renderMessages(now ? null : beforeSearch || 'latest');
     };
     count.setAttribute('aria-live', 'polite');
     calendar.type = 'date'; calendar.title = '日付へ移動'; calendar.setAttribute('aria-label', '日付へ移動');
@@ -256,9 +304,15 @@
     toolbar.append(search, count, calendar); main.append(toolbar, conversation, latest);
     conversation.addEventListener('load', e => { if (e.target.tagName === 'IMG' && hold) hold(); }, true);
     for (const type of ['wheel', 'touchmove', 'keydown', 'pointerdown']) conversation.addEventListener(type, () => { hold = null; }, {passive: true});
-    conversation.onscroll = () => { latest.hidden = !!query.trim() || conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 900; };
+    conversation.onscroll = () => {
+      const below = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight;
+      // 端に近づいたら続きを足す。
+      if (below < NEAR) found ? moreHits(conversation) : extend(conversation, false);
+      if (conversation.scrollTop < NEAR) extend(conversation, true);
+      latest.hidden = !!query.trim() || !shownRange || shownRange.end === shownRange.all.length && below < 900;
+    };
     const jump = pendingJump; pendingJump = null;
-    renderMessages(jump ? {message: jump} : query.trim() ? null : 'latest');
+    renderMessages(jump ? (typeof jump === 'string' ? {message: jump} : jump) : query.trim() ? null : 'latest');
   }
   function messageNode(m, r, {context = false, term = ''} = {}) {
     const outgoing = m.outgoing === true, sender = m.sender || (outgoing ? 'あなた' : r.name);
@@ -278,40 +332,82 @@
     if (outgoing) row.append(meta, body); else row.append(avatar(m.senderAvatar === undefined ? r.avatar : m.senderAvatar), body, meta);
     return row;
   }
-  // anchor: 'latest' | {message} | {date} | {top} | null（検索結果）
+  // ---- 会話は一度に全部は描かない：見ている場所の前後だけを出し、端に近づいたら足して、遠い側は外す ----
+  // 数千件の会話でも開くのが速く、ブラウザが抱える行と写真の数も一定に収まる。
+  function divider(date) { const node = el('div', 'date-divider', formatDay(date)); node.dataset.date = date; return node; }
+  // all[from..to) の行。日付が変わるところ（と、頼まれれば先頭）に日付ラベルを入れる。
+  function rows(room, all, from, to, top) {
+    const fragment = document.createDocumentFragment();
+    for (let i = from; i < to; i++) {
+      if (i === from ? top || !i || day(all[i]) !== day(all[i - 1]) : day(all[i]) !== day(all[i - 1])) fragment.append(divider(day(all[i])));
+      const row = messageNode(all[i], room); row.dataset.index = i; anchoring?.observe(row); fragment.append(row);
+    }
+    return fragment;
+  }
+  function extend(target, up) {
+    const range = shownRange; if (!range) return;
+    const {room, all} = range, top = target.scrollTop, before = target.scrollHeight;
+    if (up) {
+      if (!range.start) return;
+      const from = Math.max(0, range.start - CHUNK), first = target.firstElementChild;
+      // 同じ日の続きを上に足すなら、いまの先頭の日付ラベルは途中に残さない。
+      if (day(all[range.start]) === day(all[range.start - 1]) && first?.classList.contains('date-divider')) first.remove();
+      target.prepend(rows(room, all, from, range.start, true)); range.start = from;
+      target.scrollTop = top + target.scrollHeight - before;   // 上に増えた分だけ送り、見ている場所を保つ
+      // 遠くなった下側を外す。見ている場所より下なので位置は変わらない。
+      for (let last; range.end - range.start > LIMIT && (last = target.lastElementChild); last.remove()) {
+        if (!last.classList.contains('date-divider')) { anchoring?.unobserve(last); range.end = Number(last.dataset.index); }
+      }
+      while (target.lastElementChild?.classList.contains('date-divider')) target.lastElementChild.remove();
+    } else {
+      if (range.end === all.length) return;
+      const to = Math.min(all.length, range.end + CHUNK);
+      target.append(rows(room, all, range.end, to, false)); range.end = to;
+      if (range.end - range.start > LIMIT) {
+        // 遠くなった上側を外し、新しい先頭に日付ラベルを付け直して、減った分だけ戻す。
+        const start = range.end - LIMIT, grown = target.scrollHeight;
+        for (let first; (first = target.firstElementChild) && !(Number(first.dataset.index) >= start); first.remove()) anchoring?.unobserve(first);
+        target.prepend(divider(day(all[start]))); range.start = start;
+        target.scrollTop = top + target.scrollHeight - grown;
+      }
+    }
+  }
+  // anchor: 'latest' | {message} | {message, offset}（位置を保つ） | {date} | null（検索結果）
   function renderMessages(anchor) {
     const target = main.querySelector('.conversation'), count = main.querySelector('.result-count'); if (!target) return;
-    const room = activeRoom, all = loaded[room.id] || [], term = query.trim(), needle = term.toLowerCase();
-    stopPlayback(); hold = null; target.replaceChildren(); count.textContent = '';
+    const room = activeRoom, all = messagesOf(room), term = query.trim(), needle = term.toLowerCase();
+    resetConversation(); target.replaceChildren(); count.textContent = '';
     if (term) {
       // The entire room is already local, so search is a plain scan. Newest matches first.
       const hits = all.filter(m => (m.text + ' ' + m.question).toLowerCase().includes(needle)).reverse();
       count.textContent = number(hits.length) + ' 件';
       if (!hits.length) target.append(el('div', 'empty', '「' + term + '」に一致するメッセージはありません'));
-      else target.append(...hits.map(m => messageNode(m, room, {context: true, term})));
+      else { found = {room, term, hits, shown: 0}; moreHits(target); }
       target.scrollTop = 0; return;
     }
     if (!all.length) { target.append(el('div', 'empty', 'メッセージはありません')); return; }
-    // Render the history once; images remain lazy.
-    const fragment = document.createDocumentFragment(); let last = '';
-    for (const m of all) {
-      if (day(m) !== last) { last = day(m); const divider = el('div', 'date-divider', formatDay(last)); divider.dataset.date = last; fragment.append(divider); }
-      fragment.append(messageNode(m, room));
-    }
-    target.append(fragment);
-    if (anchor?.message) {
-      const row = [...target.querySelectorAll('.message-row')].find(node => node.dataset.message === anchor.message);
-      // scrollIntoView は祖先までまとめて動かすので、会話の中だけを動かす。
-      if (row) { keep(() => { target.scrollTop = row.offsetTop - (target.clientHeight - row.offsetHeight) / 2; }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1700); return; }
-    }
+    // 中心にするメッセージを決め、その前後だけを描く。
+    let center = all.length - 1;
+    if (anchor?.message) { const at = all.findIndex(m => m.id === anchor.message); if (at < 0) anchor = 'latest'; else center = at; }
+    else if (anchor?.date) { const at = all.findIndex(m => day(m) >= anchor.date), date = day(all[at < 0 ? all.length - 1 : at]); center = all.findIndex(m => day(m) === date); }
+    const end = Math.min(all.length, Math.max(center + WINDOW / 2, WINDOW)), start = Math.max(0, end - WINDOW);
+    shownRange = {room, all, start, end};
+    target.append(rows(room, all, start, end, true));
+    const row = anchor?.message || anchor?.date ? target.querySelector('.message-row[data-index="' + center + '"]') : null;
+    if (anchor?.message && anchor.offset !== undefined) { keep(() => { target.scrollTop = row.offsetTop - anchor.offset; }); return; }
+    // scrollIntoView は祖先までまとめて動かすので、会話の中だけを動かす。
+    if (anchor?.message) { keep(() => { target.scrollTop = row.offsetTop - (target.clientHeight - row.offsetHeight) / 2; }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1700); return; }
     if (anchor?.date) {
-      const dividers = [...target.querySelectorAll('.date-divider')], divider = dividers.find(node => node.dataset.date >= anchor.date) || dividers[dividers.length - 1];
       // 日付ラベルは sticky で、通り過ぎた後は offsetTop が現在位置を返す。直後のメッセージを基準にする。
-      const first = divider.nextElementSibling;
-      keep(() => { target.scrollTop = first.offsetTop - divider.offsetHeight - 30; }); return;
+      const label = row.previousElementSibling;
+      keep(() => { target.scrollTop = row.offsetTop - label.offsetHeight - 30; }); return;
     }
-    if (anchor?.top !== undefined) { target.scrollTop = anchor.top; return; }
     keep(() => { target.scrollTop = target.scrollHeight; });
+  }
+  function moreHits(target) {
+    if (!found || found.shown >= found.hits.length) return;
+    const next = found.hits.slice(found.shown, found.shown + CHUNK); found.shown += next.length;
+    target.append(...next.map(m => { const row = messageNode(m, found.room, {context: true, term: found.term}); anchoring?.observe(row); return row; }));
   }
   function renderGallery(room) {
     const gallery = el('div', 'gallery'), items = mediaOf(room).reverse(); main.append(gallery);   // 新しい順
@@ -328,7 +424,7 @@
 
   // ---- リプライ・推し・保存 ----
   function viewFrame(title, description = '') {
-    stopPlayback(); hold = null; main.replaceChildren();
+    resetConversation(); main.replaceChildren();
     const header = el('header', 'view-header'), scroll = el('div', 'view-scroll'); header.append(el('h2', '', title), el('p', '', description)); main.append(header, scroll); return scroll;
   }
   function personSelect(cls = 'mobile-filter') {
@@ -374,14 +470,15 @@
   }
   async function renderSaved() {
     const current = filters.saved, scroll = viewFrame('保存'), toolbar = el('div', 'toolbar people-toolbar'), content = el('div');
-    toolbar.append(personSelect()); content.append(el('div', 'empty', '読み込み中…')); scroll.append(toolbar, content);
+    toolbar.append(personSelect()); scroll.append(toolbar, content);
+    const waiting = setTimeout(() => content.replaceChildren(el('div', 'empty', '読み込み中…')), LOADING_AFTER);
     try {
-      await Promise.all(archive.rooms.map(loadRoom)); if (view !== 'saved' || filters.saved !== current || !scroll.isConnected) return;
+      await Promise.all(archive.rooms.map(loadRoom)).finally(() => clearTimeout(waiting)); if (view !== 'saved' || filters.saved !== current || !scroll.isConnected) return;
       renderSidebar(); content.replaceChildren();
       const grid = el('div', 'grid'); grid.append(...archive.answers.filter(a => (!current || a.user === current) && saved.has('answer:' + a.id)).map(answerCard));
       let count = grid.children.length; if (count) content.append(grid);
       for (const r of archive.rooms.filter(r => !current || r.user === current)) {
-        const messages = loaded[r.id].filter(m => saved.has('message:' + r.id + ':' + m.id)); if (!messages.length) continue;
+        const messages = messagesOf(r).filter(m => saved.has('message:' + r.id + ':' + m.id)); if (!messages.length) continue;
         const group = el('div', 'conversation'); group.append(el('h3', 'group-title', r.name), ...messages.map(m => messageNode(m, r, {context: true})));
         content.append(group); count += messages.length;
       }
@@ -397,11 +494,12 @@
     report.href = localURL('导出报告.json'); report.target = '_blank'; report.rel = 'noopener';
     node.append(el('h2', '', '表示設定'), el('h3', '', 'テーマカラー'), swatches, el('h3', '', '外観'),
       segmented([['自動', ''], ['ライト', 'light'], ['ダーク', 'dark']], theme.mode || '', value => setTheme({mode: value})),
+      el('h3', '', '自分が送ったメッセージ'), segmented([['表示', ''], ['非表示', 'hide']], hideOutgoing() ? 'hide' : '', setOutgoing),
       el('p', 'muted', '設定はこのブラウザに保存されます。'), el('h3', '', 'このアーカイブ'),
       el('p', 'muted', number(archive.rooms.length) + ' CHATS · ' + number(archive.rooms.reduce((s, r) => s + r.count, 0)) + ' メッセージ · ' + number(archive.answers.length) + ' リプライ · ' + formatDay(archive.created.slice(0, 10)) + ' に生成'), report);
     showModal(node); syncThemeControls();
   };
 
   if (!VIEWS.includes(location.hash.slice(1).split('/')[0])) history.replaceState(null, '', '#chats');
-  applyRoute();
+  applyRoute(); loadSummaries();
 })();

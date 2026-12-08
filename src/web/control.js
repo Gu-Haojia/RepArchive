@@ -200,7 +200,7 @@
     list.replaceChildren();
     for (const j of showAllHistory ? jobs : jobs.slice(0, HISTORY_PREVIEW)) {
       const tone = tones[j.state] || '', row = node('div', 'history-row ' + tone), kind = node('div', 'history-kind'), copy = node('div', 'history-copy');
-      const facts = [j.summary ? `${fmt(j.summary.messages)} 条消息 · ${fmt(j.summary.mediaFiles)} 个媒体` : '', duration(j) && '耗时 ' + duration(j)].filter(Boolean);
+      const facts = [j.account && '账号 ' + j.account, j.summary ? `${fmt(j.summary.messages)} 条消息 · ${fmt(j.summary.mediaFiles)} 个媒体` : '', duration(j) && '耗时 ' + duration(j)].filter(Boolean);
       kind.append(node('b', '', kinds[j.kind] || j.kind), timeNode(j.started));
       copy.append(node('div', 'history-detail', j.detail), node('span', 'history-sub', facts.join(' · ')));
       row.append(kind, copy, node('span', 'chip ' + tone, states[j.state] || j.state)); list.append(row);
@@ -257,7 +257,7 @@
     if (!state) return;
     const value = $('#output').value.trim().replace(/(.)[\\/]+$/, '$1'), known = state.libraries.find(lib => lib.path === value);
     const owner = known?.account, other = owner?.user_id && owner.user_id !== state.session.account?.user_id;
-    setText($('#output-hint'), !value ? '' : other && state.session.accounts?.some(a => a.user_id === owner.user_id) ? `这个位置是账号“${owner.display_name}”的备份：会使用本机保存的该账号会话更新，只下载新增内容。`
+    setText($('#output-hint'), !value ? (state.session.saved ? '' : '登录后会自动填入这个账号的备份文件夹。') : other && state.session.accounts?.some(a => a.user_id === owner.user_id) ? `这个位置是账号“${owner.display_name}”的备份：会使用本机保存的该账号会话更新，只下载新增内容。`
       : other ? `这个位置是账号“${owner.display_name}”的备份。要为当前账号导出，请换一个新的文件夹。`
       : known ? '这个位置已有备份：只下载新增内容，已下载的资源直接复用。' : '将在这个位置保存备份；如果文件夹里已有备份，会在它的基础上更新。');
   }
@@ -280,7 +280,6 @@
         selectTab('account'); toast(other ? `账号“${other.display_name}”的会话已失效，请重新登录该账号。` : s.invalid ? '登录会话已失效，请先重新登录。' : '请先登录。'); return;
       }
     }
-    if (data.kind === 'export' && data.output) await post('/api/settings', {output: data.output});
     const result = await post('/api/jobs', data);
     ++refreshTicket; state.job = result.job; state.busy = true; lastActiveJob = result.job.id; renderJob(); updateControls();
   }
@@ -311,7 +310,7 @@
   };
 
   // ---- 设置与服务 ----
-  $('#settings-form').onsubmit = e => { e.preventDefault(); action(async () => { await post('/api/settings', {output: $('#default-output').value}); $('#output').value = $('#default-output').value; outputHint(); toast('默认保存位置已更新。', true); }); };
+  $('#settings-form').onsubmit = e => { e.preventDefault(); action(async () => { await post('/api/settings', {output: $('#default-output').value}); await refresh(); $('#default-output').value = state.settings.output; toast('默认保存位置已更新。', true); }); };
   $('#shutdown').onclick = async () => {
     const body = state?.busy ? '正在运行的任务会被停止，已保存的数据会保留，下次可以继续。' : '控制台会停止运行。登录会话和导出文件都会保留。';
     if (!await confirmAction({title: '关闭服务？', body, label: '关闭服务'})) return;
@@ -322,12 +321,12 @@
   const dialog = $('#folder-dialog'), trim = path => path.replace(/(.)[\\/]+$/, '$1');
   const folderModes = {
     output: {title: '选择保存位置', select: '使用此位置', field: '#output'},
-    default: {title: '选择默认保存位置', select: '使用此位置', field: '#default-output'},
+    default: {title: '选择默认保存位置', select: '使用此位置', field: '#default-output', label: '文件夹名称', hint: '各账号的备份会保存在当前文件夹下这个名称的子文件夹里，每个账号再各占一个文件夹。要直接使用当前文件夹，请把名称留空。'},
     import: {title: '添加已有备份', select: '添加此文件夹', plain: true},
-    pack: {title: '导出备份包', select: '保存到此文件夹', plain: true, hint: '会在这个文件夹里生成一个 .zip 备份包，包含这个备份的全部数据和媒体（不含登录会话和已生成的页面）。在另一台电脑的控制台里用“导入备份包”即可还原。'},
-    package: {title: '导入备份包', select: '导入此备份包', plain: true, files: true, hint: '找到备份包（.zip 文件）并点选它。内容会解压到默认保存位置旁边的新文件夹里，并自动生成页面。'},
+    pack: {title: '导出备份包', select: '保存到此文件夹', plain: true, outgoing: '备份包里将不含自己发出的消息及其图片、视频；这个备份本身不受影响。', hint: '会在这个文件夹里生成一个 .zip 备份包，包含这个备份的全部数据和媒体（不含登录会话和已生成的页面）。在另一台电脑的控制台里用“导入备份包”即可还原。'},
+    package: {title: '导入备份包', select: '导入此备份包', plain: true, files: true, outgoing: '将不导入备份包里自己发出的消息及其图片、视频；备份包本身不受影响。', hint: '找到备份包（.zip 文件）并点选它。内容会解压到默认保存位置里的新文件夹，并自动生成页面。'},
   };
-  let parent = '', current = '', chooseMode = 'output', packTarget = null, chosenFile = '';
+  let parent = '', current = '', chooseMode = 'output', packTarget = null, chosenFile = '', suggestedOutput = '';
   async function folders(path, fallback = false) {
     const files = !!folderModes[chooseMode].files;
     const v = await request('/api/folders?path=' + encodeURIComponent(path) + (fallback ? '&fallback=1' : '') + (files ? '&files=zip' : ''));
@@ -353,12 +352,15 @@
     if (!list.children.length) list.append(node('p', 'empty', files ? '这里没有子文件夹，也没有 .zip 备份包。' : '这里没有子文件夹。'));
   }
   async function openFolder(mode, lib = null) {
-    chooseMode = mode; packTarget = lib; const m = folderModes[mode], start = trim((m.field && $(m.field).value.trim()) || state.settings.output);
+    chooseMode = mode; packTarget = lib; const m = folderModes[mode], start = trim((m.field && $(m.field).value.trim()) || state.export_default || state.settings.output + '/account');
     $('#folder-title').textContent = mode === 'pack' ? `导出“${lib.name}”的备份包` : m.title; $('#folder-select').textContent = m.select;
     $('#folder-hint').textContent = m.hint || '备份会保存在当前文件夹下这个名称的子文件夹里，不存在时自动创建。要直接使用当前文件夹，请把名称留空。';
     $('#folder-name-field').hidden = !!m.plain;
-    $('#folder-name').value = start.split(/[\\/]/).pop() || 'reparchive-backup';
-    await folders(start.replace(/[\\/][^\\/]*$/, '') || '/', true); dialog.showModal();
+    // 是否带上自己发出的消息：每次打开都回到默认（带上）。
+    $('#folder-outgoing-field').hidden = !m.outgoing; $('#folder-outgoing').checked = true;
+    $('#folder-name').value = start.split(/[\\/]/).pop() || 'reparchive-backup'; $('label[for=folder-name]').textContent = m.label || '备份文件夹名称';
+    // 只选文件夹的窗口从默认保存位置打开；要填名称的窗口从目标的上一级打开。
+    await folders(m.plain ? trim(state.settings.output) : start.replace(/[\\/][^\\/]*$/, '') || '/', true); dialog.showModal();
   }
   $$('[data-browse]').forEach(b => b.onclick = () => action(() => openFolder(b.dataset.browse)));
   $('#import').onclick = () => action(() => openFolder('import'));
@@ -370,19 +372,22 @@
     if (/[\\/]/.test(name) || name === '..' || name === '.') throw Error('请填写单个文件夹名称。');
     const value = name ? trim(current) + '/' + name : current;
     if (chooseMode === 'import') { await post('/api/libraries/import', {path: value}); toast('备份已添加。', true); }
-    else if (chooseMode === 'pack') await startJob({kind: 'pack', library: packTarget.id, output: current});
-    else if (chooseMode === 'package') { if (!chosenFile) throw Error('请先点选一个备份包。'); await startJob({kind: 'unpack', package: trim(current) + '/' + chosenFile}); }
+    else if (chooseMode === 'pack') await startJob({kind: 'pack', library: packTarget.id, output: current, outgoing: $('#folder-outgoing').checked});
+    else if (chooseMode === 'package') { if (!chosenFile) throw Error('请先点选一个备份包。'); await startJob({kind: 'unpack', package: trim(current) + '/' + chosenFile, outgoing: $('#folder-outgoing').checked}); }
     else { $(folderModes[chooseMode].field).value = value; outputHint(); }
     dialog.close();
   });
   $('#import-package').onclick = () => action(() => openFolder('package'));
+  $('#folder-outgoing').onchange = e => { const m = folderModes[chooseMode]; $('#folder-hint').textContent = e.target.checked ? m.hint : m.outgoing; };
 
 
   // ---- 状态轮询 ----
   async function refresh() {
     const ticket = ++refreshTicket, snapshot = await request('/api/status'); if (ticket !== refreshTicket) return;
     state = snapshot; csrf = state.csrf; offline = false; failures = 0;
-    if (!initialized) { $('#output').value = state.settings.output; $('#default-output').value = state.settings.output; initialized = true; }
+    if (!initialized) { $('#default-output').value = state.settings.output; initialized = true; }
+    // 保存位置跟着当前账号走：没有手动改过时，换账号或改默认位置后自动换成新账号的文件夹。
+    if (state.export_default !== suggestedOutput) { if (['', suggestedOutput].includes($('#output').value.trim())) $('#output').value = state.export_default; suggestedOutput = state.export_default; }
     renderSession(); renderJob();
     if (state.busy && state.job) lastActiveJob = state.job.id;
     else if (lastActiveJob && state.job?.id === lastActiveJob && state.job.finished) {
