@@ -16,6 +16,7 @@
   let activeRoom = null, view = '', query = '', mode = 'messages', appliedHash = null;
   let shownRange = null, found = null;   // 会話に出している範囲と、検索結果の表示状況
   const LOADING_AFTER = 250;   // この時間(ms)で読めなければ「読み込み中」を出す
+  const SOON = 8;   // 最新側のこの件数は、開いたときに見えるので待たずに読み込む
   const WINDOW = 120, CHUNK = 80, LIMIT = 360, NEAR = 1500;   // 最初に描く件数、一度に足す件数、保つ上限、端とみなす距離(px)
   let pendingJump = null, hold = null, playingMedia = null, box = null, swipe = null, answerQuery = '', cardsMode = false;
 
@@ -337,15 +338,23 @@
     const jump = pendingJump; pendingJump = null;
     renderMessages(jump ? (typeof jump === 'string' ? {message: jump} : jump) : query.trim() ? null : 'latest');
   }
-  function messageNode(m, r, {context = false, term = ''} = {}) {
+  // 大きさが分かっている写真と動画は、読み込む前から表示時の大きさで場所を取っておく（viewer.css の .sized）。
+  // 後から出てきても前後のメッセージを押しのけない。
+  function sized(node, size, limit) {
+    if (!(size?.[0] > 0 && size[1] > 0)) return node;
+    node.classList.add('sized'); node.style.setProperty('--ratio', size[0] / size[1]);
+    if (limit) node.style.setProperty('--natural', size[0] + 'px');   // 写真は元の大きさより大きくしない
+    return node;
+  }
+  function messageNode(m, r, {context = false, term = '', eager = false} = {}) {
     const outgoing = m.outgoing === true, sender = m.sender || (outgoing ? 'あなた' : r.name);
     const row = el('article', outgoing ? 'message-row outgoing' : 'message-row'), body = el('div', 'message-body'), bubble = el('div', 'bubble'), meta = el('div', 'message-meta');
     row.dataset.message = m.id; row.setAttribute('aria-label', sender + 'のメッセージ');
     if (!outgoing && sender !== r.name) bubble.append(el('div', 'message-sender', sender));
     if (m.question) bubble.append(marked('p', 'question', m.question, term));
     if (m.text) bubble.append(marked('p', '', m.text, term));
-    if (m.image) { bubble.classList.add('media'); const photo = button('', () => openMedia(r, m.id), 'photo'); photo.setAttribute('aria-label', '写真を拡大'); photo.append(image(m.image, '', '写真')); bubble.append(photo); }
-    if (m.video) { bubble.classList.add('media'); const v = el('video'); v.controls = true; v.playsInline = true; v.preload = 'none'; v.src = localURL(m.video); if (m.poster) v.poster = localURL(m.poster); bubble.append(v); }
+    if (m.image) { bubble.classList.add('media'); const photo = button('', () => openMedia(r, m.id), 'photo'); photo.setAttribute('aria-label', '写真を拡大'); photo.append(sized(image(m.image, '', '写真', eager), m.imageSize, true)); bubble.append(photo); }
+    if (m.video) { bubble.classList.add('media'); const v = el('video'); v.controls = true; v.playsInline = true; v.preload = 'none'; v.src = localURL(m.video); if (m.poster) v.poster = localURL(m.poster); bubble.append(sized(v, m.posterSize)); }
     if (!m.text && !m.image && !m.video) bubble.append(el('p', '', m.deleted ? '削除されたメッセージ' : '添付ファイル未保存'));
     body.append(bubble);
     // 検索結果とお気に入りは前後が見えないので、日付と元の会話への入口を付ける。
@@ -363,7 +372,7 @@
     const fragment = document.createDocumentFragment();
     for (let i = from; i < to; i++) {
       if (i === from ? top || !i || day(all[i]) !== day(all[i - 1]) : day(all[i]) !== day(all[i - 1])) fragment.append(divider(day(all[i])));
-      const row = messageNode(all[i], room); row.dataset.index = i; anchoring?.observe(row); fragment.append(row);
+      const row = messageNode(all[i], room, {eager: i >= all.length - SOON}); row.dataset.index = i; anchoring?.observe(row); fragment.append(row);
     }
     return fragment;
   }

@@ -153,6 +153,10 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .photo { display: block; border-radius: 12px; overflow: hidden; cursor: zoom-in; }
 .photo img { display: block; width: auto; max-width: 100%; max-height: 420px; min-height: 72px; min-width: 72px; background: var(--field); }
 .bubble video { display: block; max-width: 100%; max-height: 420px; border-radius: 12px; background: #000; }
+/* 大きさが分かっているものは、読み込む前から表示時の大きさにしておく：高さ 420px に収まる幅（写真は元の幅まで）。
+   幅が決まれば高さは比率から決まるので、読み込みの前後で大きさが変わらない。 */
+.photo img, .bubble video { --fit: 420px; --natural: 100000px; }
+.photo img.sized, .bubble video.sized { width: min(calc(var(--fit) * var(--ratio)), var(--natural)); height: auto; aspect-ratio: var(--ratio); max-height: none; min-width: 0; min-height: 0; }
 .message-meta { display: flex; flex-direction: column; align-items: center; gap: 2px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .star { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--muted); }
 .star svg { width: 17px; height: 17px; }
@@ -273,7 +277,7 @@ dialog::backdrop { background: #0b0b10b8; }
   .toolbar input[type=date] { width: 132px; }
   .conversation { padding: 4px 12px 24px; }
   .message-body { max-width: 78%; }
-  .photo img, .bubble video { max-height: 360px; }
+  .photo img, .bubble video { max-height: 360px; --fit: 360px; }
   .to-latest { right: 12px; bottom: 16px; }
   .gallery { padding: 0 2px 24px; }
   .gallery h3 { margin: 0; padding-inline: 12px; }

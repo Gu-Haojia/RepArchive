@@ -18,6 +18,7 @@ DATABASE = 'archive.sqlite3'
 JUNK = ('.DS_Store', 'Thumbs.db', '.archive.lock')
 JUNK_SUFFIXES = ('.part', '.building', '-wal', '-shm', '-journal')
 MEDIA_KEYS = ('image', 'video', 'poster', 'senderAvatar')
+MEDIA_SIZES = {'image': 'imageSize', 'poster': 'posterSize'}
 OUTGOING_MEDIA = ('image_url', 'video_url', 'video_thumbnail_jpeg_url', 'video_thumbnail_gif_url')
 # _data 里另外存着聊天原文的位置：接口原始响应、旧版可读页及其入口。页面生成用不到它们；
 # 不带自己发出的消息时整体略过，下次“更新资源”会重新写入。
@@ -146,7 +147,12 @@ def unify(target, roots):
                 elif key not in matches:
                     matches.append(key)
                 # 一边缺少附件时，用另一边已下载的补上。
-                entry['by_id'][key] = {**item, **{field: other[field] for field in MEDIA_KEYS if not item.get(field) and other.get(field)}}
+                merged = {**item, **{field: other[field] for field in MEDIA_KEYS if not item.get(field) and other.get(field)}}
+                # 尺寸跟着附件走：只有另一边记录了尺寸时（它的页面生成得更晚）也补上。
+                for field, size in MEDIA_SIZES.items():
+                    if merged.get(field) and not merged.get(size) and other.get(size):
+                        merged[size] = other[size]
+                entry['by_id'][key] = merged
         details.append({'name': root.name, 'messages': count, 'finished_at': source['report'].get('finished_at', '')})
 
     owned = set()

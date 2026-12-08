@@ -85,6 +85,14 @@ class UnifiedTest(unittest.TestCase):
         first = self.messages('author')[1][0]
         self.assertEqual(first['id'], 'm')
         self.assertIn('/account-a/', first['image'])
+        self.assertNotIn('imageSize', first)
+        # 附件的尺寸跟着附件一起补上
+        room = self.a / '页面资源/聊天/room.js'
+        messages = bundle.read_room(room)
+        messages[0]['imageSize'] = [3, 4]
+        room.write_text('RepArchive.registerRoom("room",' + json.dumps(messages, ensure_ascii=False) + ');', encoding='utf-8')
+        bundle.unify(self.target, [self.a, self.b])
+        self.assertEqual(self.messages('author')[1][0]['imageSize'], [3, 4])
 
 
 class PackageTest(unittest.TestCase):

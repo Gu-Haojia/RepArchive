@@ -102,6 +102,67 @@ def prepare(root):
     return root, data
 
 
+def image_size(path):
+    """图片显示时的宽和高（JPEG 已按 EXIF 方向调整）。只读文件开头的信息，不解码；认不出时返回 None。
+    页面用它在图片读取之前就留好位置，图片出现时不会把别的内容顶开。"""
+    try:
+        with open(path, 'rb') as stream:
+            head = stream.read(32)
+            number = lambda data, order='big': int.from_bytes(data, order)
+            if head[:8] == b'\x89PNG\r\n\x1a\n' and head[12:16] == b'IHDR':
+                return [number(head[16:20]), number(head[20:24])]
+            if head[:6] in (b'GIF87a', b'GIF89a'):
+                return [number(head[6:8], 'little'), number(head[8:10], 'little')]
+            if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+                if head[12:16] == b'VP8X':
+                    return [number(head[24:27], 'little') + 1, number(head[27:30], 'little') + 1]
+                if head[12:16] == b'VP8L' and head[20:21] == b'\x2f':
+                    bits = number(head[21:25], 'little')
+                    return [(bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1]
+                if head[12:16] == b'VP8 ' and head[23:26] == b'\x9d\x01\x2a':
+                    return [number(head[26:28], 'little') & 0x3fff, number(head[28:30], 'little') & 0x3fff]
+                return None
+            if head[:2] != b'\xff\xd8':
+                return None
+            stream.seek(2)
+            turned = False
+            while True:
+                byte = stream.read(1)
+                if byte != b'\xff':
+                    if not byte:
+                        return None
+                    continue
+                marker = stream.read(1)
+                while marker == b'\xff':
+                    marker = stream.read(1)
+                code = marker[0] if marker else 0xd9
+                if code in (0xd9, 0xda):
+                    return None
+                if code == 0x01 or 0xd0 <= code <= 0xd8:
+                    continue
+                length = number(stream.read(2)) - 2
+                if length < 0:
+                    return None
+                if 0xc0 <= code <= 0xcf and code not in (0xc4, 0xc8, 0xcc):
+                    frame = stream.read(5)
+                    height, width = number(frame[1:3]), number(frame[3:5])
+                    if not width or not height:
+                        return None
+                    return [height, width] if turned else [width, height]
+                segment = stream.read(length)
+                if code == 0xe1 and segment[:6] == b'Exif\x00\x00':
+                    # EXIF 方向 5–8 表示显示时要转 90 度，宽高对调。
+                    tiff = segment[6:]
+                    order = 'little' if tiff[:2] == b'II' else 'big'
+                    start = number(tiff[4:8], order)
+                    for index in range(number(tiff[start:start + 2], order)):
+                        entry = tiff[start + 2 + index * 12:start + 14 + index * 12]
+                        if len(entry) == 12 and number(entry[:2], order) == 0x0112:
+                            turned = number(entry[8:10], order) in (5, 6, 7, 8)
+    except (OSError, IndexError):
+        return None
+
+
 def clean_name(value, limit=70):
     text = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', str(value)).strip(' .')[:limit].rstrip(' .')
     if text.upper() in ('CON', 'PRN', 'AUX', 'NUL') or re.fullmatch(r'(COM|LPT)[0-9]', text.upper()):
@@ -196,6 +257,12 @@ def generate(root, progress=lambda **kw: None, cancel=None):
             linked_checks[Path(rel).as_posix()] = {'size': record[1], 'sha256': record[2], 'source': '_data/' + record[0]}
             linked.add(record[0])
             return Path(rel).as_posix()
+        sizes = {}
+        def size_of(url):
+            record = assets.get(url)
+            if record and record[0] not in sizes:
+                sizes[record[0]] = image_size(data / record[0])
+            return sizes[record[0]] if record else None
         def suffix(url, fallback):
             ext = Path(urlsplit(url or '').path).suffix.lower()
             return ext if re.fullmatch(r'\.[a-z0-9]{1,5}', ext) else fallback
@@ -242,6 +309,10 @@ def generate(root, progress=lambda **kw: None, cancel=None):
                 msg = {'id': mid, 'date': stamp, 'type': value.get('type', 0), 'text': value.get('content', ''), 'question': value.get('card_content', ''),
                        'outgoing': outgoing, 'sender': sender, 'senderAvatar': sender_avatar,
                        'image': local.get('image_url', ''), 'video': local.get('video_url', ''), 'poster': local.get('video_thumbnail_jpeg_url', ''), 'videoId': value.get('video_id', ''), 'deleted': value.get('deleted', False)}
+                # 图片和视频封面的尺寸：页面据此预留位置。
+                for field, key in (('imageSize', 'image_url'), ('posterSize', 'video_thumbnail_jpeg_url')):
+                    if local.get(key) and (size := size_of(value[key])):
+                        msg[field] = size
                 messages.append(msg)
                 sender_label = '我' if outgoing else sender
                 md.append('\n## ' + stamp + ' · ' + sender_label + '\n\n' + msg['text'] + '\n')

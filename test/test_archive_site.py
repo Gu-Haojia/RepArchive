@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import threading
 import unittest
 
+from archive_bundle import read_room
 import archive_site as site
 import export_replive as core
 
@@ -149,6 +151,50 @@ class ArchiveSiteTest(unittest.TestCase):
                 thread = threading.Thread(target=concurrent);thread.start();thread.join(5)
                 self.assertEqual(len(errors), 1)
             self.assertEqual(site.generate(root)['summary']['messages'], 1)
+
+    def test_image_sizes_are_read_from_headers_and_written_for_the_pages(self):
+        def jpeg(width, height, orientation=None, order='MM'):
+            pack = lambda value, size: value.to_bytes(size, 'big' if order == 'MM' else 'little')
+            exif = b''
+            if orientation:
+                tiff = order.encode() + pack(42, 2) + pack(8, 4) + pack(1, 2) + pack(0x0112, 2) + pack(3, 2) + pack(1, 4) + pack(orientation, 2) + b'\0\0' + pack(0, 4)
+                body = b'Exif\0\0' + tiff
+                exif = b'\xff\xe1' + (len(body) + 2).to_bytes(2, 'big') + body
+            frame = b'\x08' + height.to_bytes(2, 'big') + width.to_bytes(2, 'big') + b'\x03' + b'\x01\x22\x00\x02\x11\x01\x03\x11\x01'
+            return b'\xff\xd8' + b'\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0' + exif + b'\xff\xff\xc2' + (len(frame) + 2).to_bytes(2, 'big') + frame + b'\xff\xda\x00\x02\xff\xd9'
+        samples = {
+            'plain.jpg': (jpeg(4032, 3024), [4032, 3024]),
+            'turned.jpg': (jpeg(4032, 3024, 6), [3024, 4032]),              # 显示时旋转 90 度
+            'turned-little.jpg': (jpeg(4032, 3024, 8, 'II'), [3024, 4032]),
+            'upside.jpg': (jpeg(4032, 3024, 3), [4032, 3024]),              # 旋转 180 度不改变宽高
+            'a.png': (b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR' + (640).to_bytes(4, 'big') + (480).to_bytes(4, 'big') + b'\x08\x02\0\0\0', [640, 480]),
+            'a.gif': (b'GIF89a' + (320).to_bytes(2, 'little') + (200).to_bytes(2, 'little') + b'\0' * 8, [320, 200]),
+            'x.webp': (b'RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0' + (799).to_bytes(3, 'little') + (599).to_bytes(3, 'little'), [800, 600]),
+            'l.webp': (b'RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f' + ((800 - 1) | (600 - 1) << 14).to_bytes(4, 'little') + b'\0' * 8, [800, 600]),
+            'v.webp': (b'RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a' + (800).to_bytes(2, 'little') + (600).to_bytes(2, 'little') + b'\0' * 4, [800, 600]),
+            'broken.jpg': (b'\xff\xd8\xff\xe0\x00', None),
+            'text.jpg': (b'jpeg', None),
+            'empty.jpg': (b'', None),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            for name, (content, expected) in samples.items():
+                path = Path(temp) / name
+                path.write_bytes(content)
+                self.assertEqual(site.image_size(path), expected, name)
+            self.assertIsNone(site.image_size(Path(temp) / 'missing.jpg'))
+            # 生成页面时写进消息数据；读不出尺寸的附件不带这个字段
+            root = Path(temp) / 'backup'
+            fixture(root)
+            self.assertNotIn('imageSize', read_room(site.generate(root) and root / '页面资源/聊天/room.js')[0])
+            picture = root / '_data/media/avatar.jpg'
+            picture.write_bytes(samples['turned.jpg'][0])
+            db = sqlite3.connect(root / '_data/archive.sqlite3')
+            db.execute('UPDATE assets SET size=?, sha256=?', (picture.stat().st_size, core.file_hash(picture)))
+            db.commit(); db.close()
+            site.generate(root)
+            message = read_room(root / '页面资源/聊天/room.js')[0]
+            self.assertEqual((message['imageSize'], 'posterSize' in message), ([3024, 4032], False))
+            self.assertTrue(site.verify(root)['ok'])
 
     def test_vtt_cues_support_direct_offline_captions(self):
         with tempfile.TemporaryDirectory() as temp:
